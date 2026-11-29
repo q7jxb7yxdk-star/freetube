@@ -49,6 +49,7 @@ struct VideoCard: View {
                 .frame(maxWidth: .infinity)
                 .aspectRatio(16/9, contentMode: .fill)
                 .clipped()
+                .overlay(alignment: .bottom) { ThumbnailWatchProgress(video: video) }
 
             if !video.durationString.isEmpty {
                 Text(video.durationString)

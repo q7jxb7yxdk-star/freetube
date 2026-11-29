@@ -13,6 +13,7 @@ import SwiftData
 @available(iOS 17.0, *)
 struct SearchContent: View {
     @Bindable var model: SearchViewModel
+    let videoColumnCount: Int
     let onRunSearch: () -> Void
     @Environment(PlayerStateManager.self) private var player
     @Environment(\.modelContext) private var modelContext
@@ -112,15 +113,26 @@ struct SearchContent: View {
             if !results.videos.isEmpty {
                 Section("Videos") {
                     let lookaheadIDs = Set(results.videos.suffix(5).map(\.id))
-                    ForEach(results.videos) { video in
-                        VideoRow(video: video, showsMoreMenu: true) {
-                            player.load(video)
-                        }
-                        .onAppear {
-                            guard lookaheadIDs.contains(video.id),
-                                  results.continuationToken != nil,
-                                  !model.isLoading else { return }
-                            Task { await model.loadMore() }
+                    let loadMoreIfNeeded: (Video) -> Void = { video in
+                        guard lookaheadIDs.contains(video.id),
+                              results.continuationToken != nil,
+                              !model.isLoading else { return }
+                        Task { await model.loadMore() }
+                    }
+                    if videoColumnCount > 1 {
+                        SearchVideoGridRows(
+                            videos: results.videos,
+                            columnCount: videoColumnCount,
+                            onVideoAppear: loadMoreIfNeeded
+                        )
+                    } else {
+                        ForEach(results.videos) { video in
+                            VideoRow(
+                                video: video,
+                                onTap: { player.load(video, resumeFromLocalHistory: true) },
+                                showsMoreMenu: true
+                            )
+                            .onAppear { loadMoreIfNeeded(video) }
                         }
                     }
                     if model.isLoading {
@@ -134,6 +146,37 @@ struct SearchContent: View {
             }
         }
         .listStyle(.plain)
+    }
+}
+
+/// Each grid row is a List row so the feed and results keep their existing row recycling.
+@available(iOS 17.0, *)
+struct SearchVideoGridRows: View {
+    let videos: [Video]
+    let columnCount: Int
+    let onVideoAppear: (Video) -> Void
+    @Environment(PlayerStateManager.self) private var player
+
+    var body: some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: columnCount)
+        let rowStarts = Array(stride(from: 0, to: videos.count, by: columnCount))
+
+        ForEach(rowStarts, id: \.self) { start in
+            let end = min(start + columnCount, videos.count)
+            LazyVGrid(columns: columns, spacing: 0) {
+                ForEach(videos[start..<end]) { video in
+                    VideoCard(
+                        video: video,
+                        onTap: { player.load(video, resumeFromLocalHistory: true) },
+                        showsMoreMenu: true
+                    )
+                    .onAppear { onVideoAppear(video) }
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 12, trailing: 16))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+        }
     }
 }
 
@@ -184,7 +227,11 @@ struct ConditionalSearchable: ViewModifier {
 
     func body(content: Content) -> some View {
         if enabled {
-            content.searchable(text: $text, prompt: Text(prompt))
+            content.searchable(
+                text: $text,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: Text(prompt)
+            )
         } else {
             content
         }

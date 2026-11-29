@@ -1,9 +1,7 @@
 import Foundation
 import Security
 
-/// Tiny `Security`-framework Keychain wrapper. Used until/unless the project adopts `KeychainAccess`
-/// as listed in the locked stack. Once `KeychainAccess` is added via SPM, swap the body of these
-/// methods to call into `Keychain(service:)`. The call sites in this app do not change.
+/// Stores, reads, and deletes strings in the Keychain using the `Security` framework.
 enum KeychainHelper {
     static let service = "com.leshko.freetube"
 

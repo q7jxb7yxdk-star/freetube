@@ -60,7 +60,7 @@ struct DownloadsScreen: View {
     /// "tracked" rows (file has our metadata xattr) and "orphan" rows (file present but no
     /// xattr — surfaces with filename-as-title). We just map and apply the user's sort.
     private var savedItems: [SavedItem] {
-        sortItems(store.entries.map(SavedItem.init(from:)))
+        sortItems(store.entries.map { SavedItem(from: $0) })
     }
 
     /// Aggregate stats shown under the title.
@@ -93,6 +93,7 @@ struct DownloadsScreen: View {
                 }
             }
             .navigationTitle("Downloads")
+            .toolbarTitleDisplayMode(isSelecting ? .inline : .inlineLarge)
             .environment(\.editMode, .constant(isSelecting ? .active : .inactive))
             .toolbar {
                 transferToolbarItem
@@ -181,7 +182,7 @@ struct DownloadsScreen: View {
                 Text(snapshot.title)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(2)
-                progress(for: snapshot.state)
+                progress(for: snapshot)
             }
             Spacer()
             Button(role: .destructive) {
@@ -195,14 +196,44 @@ struct DownloadsScreen: View {
     }
 
     @ViewBuilder
-    private func progress(for state: DownloadTaskSnapshot.State) -> some View {
-        switch state {
+    private func progress(for snapshot: DownloadTaskSnapshot) -> some View {
+        switch snapshot.state {
         case .queued:
             Text("Queued").font(.caption).foregroundStyle(.secondary)
         case .downloading(let value):
             VStack(alignment: .leading, spacing: 2) {
-                ProgressView(value: value)
-                Text("\(Int(value * 100))%").font(.caption2).foregroundStyle(.secondary)
+                if snapshot.isProgressIndeterminate {
+                    ProgressView()
+                } else {
+                    ProgressView(value: value)
+                }
+                HStack(spacing: 4) {
+                    if let height = snapshot.videoHeight {
+                        Text(verbatim: "\(height)p")
+                        Text(verbatim: "·").accessibilityHidden(true)
+                    }
+                    switch snapshot.transferStage {
+                    case .video: Text("Video track")
+                    case .audio: Text("Audio track")
+                    case .merging: Text("Merging files…")
+                    case .processing: Text("Processing…")
+                    case nil:
+                        if snapshot.isProgressIndeterminate { Text("Downloading") }
+                    }
+                    if !snapshot.isProgressIndeterminate {
+                        Text("\(Int(value * 100))%")
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                if let details = snapshot.transferDetails {
+                    let summary = transferDetailText(for: details)
+                    if !summary.isEmpty {
+                        Text(verbatim: summary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
         case .paused:
             Text("Paused").font(.caption).foregroundStyle(.secondary)
@@ -213,13 +244,31 @@ struct DownloadsScreen: View {
         }
     }
 
+    private func transferDetailText(for details: DownloadTaskSnapshot.TransferDetails) -> String {
+        var components: [String] = []
+        if let completed = details.completedFragments {
+            if let total = details.totalFragments {
+                components.append(String(localized: "Segments completed \(completed) / \(total)"))
+            } else {
+                components.append(String(localized: "Segments completed \(completed)"))
+            }
+        }
+        if let rate = details.bytesPerSecond {
+            let formatted = ByteCountFormatter.string(fromByteCount: rate, countStyle: .decimal)
+            components.append(String(localized: "\(formatted)/s"))
+        }
+        return components.joined(separator: " · ")
+    }
+
     // MARK: - Downloaded row + per-row menu
 
     @ViewBuilder
     private func savedItemRow(_ item: SavedItem) -> some View {
+        let progressID = item.originalURL.map { PlayerStateManager.thumbnailProgressID(forLink: $0) } ?? item.videoID
         HStack(spacing: 12) {
             thumbnail(data: item.thumbnailData)
                 .frame(width: 96, height: 56)
+                .overlay(alignment: .bottom) { ThumbnailWatchProgress(id: progressID) }
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(2)
@@ -546,16 +595,18 @@ struct DownloadsScreen: View {
     }
 
     private func playLocal(_ item: SavedItem) {
-        if item.isFromURL {
+        if let originalURL = item.originalURL {
             // URL-fetched items don't have a YouTube `videoID` the resolver could use, and
             // the file's already on disk — `loadLocalFile` plays it directly without going
             // through `ensureDownloaded`. The synthetic Video built inside that method
             // gives the mini-player/popup chrome everything it needs.
             player.loadLocalFile(
                 at: item.fileURL,
+                originalURL: originalURL,
                 title: item.title,
                 source: item.channelName.isEmpty ? nil : item.channelName,
-                thumbnailURL: nil
+                thumbnailURL: nil,
+                resumeFromDeviceHistory: true
             )
             return
         }
@@ -573,7 +624,7 @@ struct DownloadsScreen: View {
             isLive: false,
             isShort: false
         )
-        player.load(video)
+        player.load(video, resumeFromDeviceHistory: true)
     }
 }
 

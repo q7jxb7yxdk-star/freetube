@@ -38,11 +38,9 @@ final class URLDownloadManager {
     /// (instead of just hiding the row). Cleared on completion/failure/cancellation.
     @ObservationIgnored private var taskHandles: [String: Task<URL, Error>] = [:]
 
-    // `nonisolated` so the off-main execute() chain (downloadDirect's byte loop in
-    // particular) can read these without hopping back to the main actor for every log
-    // line / cookie peek.
+    // Background download workers can log without hopping to the main actor.
     @ObservationIgnored private nonisolated let log = AppLog(subsystem: "com.leshko.freetube", category: "URLDownloadManager")
-    @ObservationIgnored private nonisolated let preferences = UserPreferences()
+    @ObservationIgnored private let preferences = UserPreferences()
 
     private init() {}
 
@@ -79,6 +77,7 @@ final class URLDownloadManager {
             key: key,
             mediaTitle: media.title,
             formatLabel: Self.summaryLabel(video: video, audio: audio),
+            videoHeight: video?.hasVideo == true ? video?.height : nil,
             state: .queued,
             startedAt: .now
         )
@@ -156,7 +155,8 @@ final class URLDownloadManager {
             videoID: originalURL, // used as the cancel-routing key in DownloadsViewModel
             title: title,
             state: snapshotState,
-            createdAt: .now
+            createdAt: .now,
+            videoHeight: jobs[originalURL]?.videoHeight
         ))
     }
 
@@ -651,6 +651,7 @@ struct FetchJob: Identifiable, Sendable, Equatable {
     let key: String
     let mediaTitle: String
     let formatLabel: String
+    let videoHeight: Int?
     var state: State
     let startedAt: Date
 
@@ -679,7 +680,7 @@ struct FetchJob: Identifiable, Sendable, Equatable {
 /// **Encoder availability** (bundled `ffmpeg-ios-lame` variant):
 ///   - `h264_videotoolbox` for video → H.264 (Apple hardware, GPL-free)
 ///   - `libmp3lame` for audio → MP3
-struct ConversionOptions: Sendable {
+nonisolated struct ConversionOptions: Sendable {
     var videoToH264: Bool = false
     var audioToMP3: Bool = false
 

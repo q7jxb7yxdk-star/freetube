@@ -7,9 +7,40 @@ import Observation
 final class SettingsViewModel {
     var preferences = UserPreferences()
 
-    var preferredQuality: VideoQuality {
-        get { preferences.preferredQuality }
-        set { preferences.preferredQuality = newValue }
+    var downloadQuality: VideoQuality {
+        get {
+            access(keyPath: \.downloadQuality)
+            return preferences.downloadQuality
+        }
+        set {
+            withMutation(keyPath: \.downloadQuality) {
+                preferences.downloadQuality = newValue
+            }
+        }
+    }
+
+    var wifiStreamingQuality: VideoQuality {
+        get {
+            access(keyPath: \.wifiStreamingQuality)
+            return preferences.wifiStreamingQuality
+        }
+        set {
+            withMutation(keyPath: \.wifiStreamingQuality) {
+                preferences.wifiStreamingQuality = newValue
+            }
+        }
+    }
+
+    var cellularStreamingQuality: VideoQuality {
+        get {
+            access(keyPath: \.cellularStreamingQuality)
+            return preferences.cellularStreamingQuality
+        }
+        set {
+            withMutation(keyPath: \.cellularStreamingQuality) {
+                preferences.cellularStreamingQuality = newValue
+            }
+        }
     }
 
     var appearanceMode: AppearanceMode {
@@ -22,19 +53,14 @@ final class SettingsViewModel {
         set { preferences.allowCellularDownloads = newValue }
     }
 
-    var alwaysDownloadBeforePlayback: Bool {
-        get { preferences.alwaysDownloadBeforePlayback }
-        set { preferences.alwaysDownloadBeforePlayback = newValue }
-    }
-
     var autoplayNext: Bool {
         get { preferences.autoplayNext }
         set { preferences.autoplayNext = newValue }
     }
 
-    var prefetchNextInQueue: Bool {
-        get { preferences.prefetchNextInQueue }
-        set { preferences.prefetchNextInQueue = newValue }
+    var syncYouTubeWatchHistory: Bool {
+        get { preferences.syncYouTubeWatchHistory }
+        set { preferences.syncYouTubeWatchHistory = newValue }
     }
 
     // MARK: - Diagnostics
@@ -62,9 +88,14 @@ final class SettingsViewModel {
     }
 
     var downloadCacheLimit: DownloadCacheLimit {
-        get { preferences.downloadCacheLimit }
+        get {
+            access(keyPath: \.downloadCacheLimit)
+            return preferences.downloadCacheLimit
+        }
         set {
-            preferences.downloadCacheLimit = newValue
+            withMutation(keyPath: \.downloadCacheLimit) {
+                preferences.downloadCacheLimit = newValue
+            }
             // Apply the new cap immediately so the user doesn't have to download a new video to
             // see eviction kick in. `DownloadsStore.enforceCacheLimit` no-ops on `.unlimited`
             // (nil bytes) and posts the change notification once files have been removed.
@@ -73,8 +104,15 @@ final class SettingsViewModel {
     }
 
     var concurrentFragments: Int {
-        get { preferences.concurrentFragments }
-        set { preferences.concurrentFragments = newValue }
+        get {
+            access(keyPath: \.concurrentFragments)
+            return preferences.concurrentFragments
+        }
+        set {
+            withMutation(keyPath: \.concurrentFragments) {
+                preferences.concurrentFragments = newValue
+            }
+        }
     }
 
     // MARK: - yt-dlp updater

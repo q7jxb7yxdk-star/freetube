@@ -62,7 +62,11 @@ struct ChannelTabScreen: View {
         } else {
             List {
                 ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
-                    VideoRow(video: video) { player.load(video) }
+                    VideoRow(
+                        video: video,
+                        onTap: { player.load(video) },
+                        showsMoreMenu: true
+                    )
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                         .onAppear { prefetchIfNeeded(currentIndex: index, total: videos.count) }
@@ -83,7 +87,7 @@ struct ChannelTabScreen: View {
             List {
                 ForEach(Array(playlists.enumerated()), id: \.element.id) { index, playlist in
                     NavigationLink {
-                        PlaylistScreen(playlistID: playlist.id)
+                        PlaylistScreen(playlistID: playlist.id, showsVideoMoreMenu: true)
                     } label: {
                         PlaylistRow(playlist: playlist)
                     }

@@ -17,6 +17,7 @@ struct SettingsScreen: View {
     /// Wraps a single URL for the Share sheet. Optional because the sheet only presents when
     /// the user taps "Share latest log" AND there's a file to share. `nil` → sheet not shown.
     @State private var shareLogURL: URL?
+    @State private var isPreparingLogToShare = false
 
     /// "Are you sure?" confirmation for the destructive Clear-all-logs button.
     @State private var showingClearLogsConfirmation = false
@@ -32,20 +33,26 @@ struct SettingsScreen: View {
         return formatter.string(fromByteCount: currentCacheBytes)
     }
 
+    @ViewBuilder private var videoQualityOptions: some View {
+        Text("Highest available").tag(VideoQuality.highest)
+        ForEach(VideoQuality.allCases.filter { ($0.heightCap ?? 0) > 0 && $0 != .auto }) { quality in
+            Text(quality.rawValue).tag(quality)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Picker("Preferred quality", selection: Bindable(model).preferredQuality) {
-                        ForEach(VideoQuality.allCases) { quality in
-                            Text(quality.rawValue).tag(quality)
+                Section("Playback") {
+                    Toggle("Autoplay next video", isOn: Bindable(model).autoplayNext)
+                    Toggle(isOn: Bindable(model).syncYouTubeWatchHistory) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Sync to YouTube watch history")
+                            Text("When signed in, report new video plays to your YouTube account.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    Toggle("Autoplay next video", isOn: Bindable(model).autoplayNext)
-                } header: {
-                    Text("Playback")
-                } footer: {
-                    Text("Videos download to your device before playback. Lower qualities save space and download faster.")
                 }
 
                 Section("Search") {
@@ -53,8 +60,21 @@ struct SettingsScreen: View {
                 }
 
                 Section {
+                    Picker("Wi-Fi quality", selection: Bindable(model).wifiStreamingQuality) {
+                        videoQualityOptions
+                    }
+                    Picker("Cellular quality", selection: Bindable(model).cellularStreamingQuality) {
+                        videoQualityOptions
+                    }
+                } header: {
+                    Text("Streaming quality")
+                }
+
+                Section {
+                    Picker("Download quality", selection: Bindable(model).downloadQuality) {
+                        videoQualityOptions
+                    }
                     Toggle("Allow cellular data", isOn: Bindable(model).allowCellularDownloads)
-                    Toggle("Prefetch next video", isOn: Bindable(model).prefetchNextInQueue)
                     Picker("Cache limit", selection: Bindable(model).downloadCacheLimit) {
                         ForEach(DownloadCacheLimit.allCases) { option in
                             Text(option.displayName).tag(option)
@@ -68,7 +88,10 @@ struct SettingsScreen: View {
                 } header: {
                     Text("Downloads")
                 } footer: {
-                    Text("Currently using \(formattedCacheUsage). When the cache exceeds the limit, the oldest downloads are removed to fit.\n\nPrefetch starts a background download of the next queued video as soon as the current one plays, so tapping Next is instant. Turn off to save bandwidth.\n\nParallel fragments controls how many HLS/DASH chunks yt-dlp fetches at once inside a single download — higher values are faster on good connections; values above 8 can trigger YouTube rate-limiting.")
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("New YouTube downloads require the exact resolution when one is selected.")
+                        Text("Currently using \(formattedCacheUsage). When the cache exceeds the limit, the oldest downloads are removed to fit.\n\nParallel fragments controls how many HLS/DASH chunks yt-dlp fetches at once inside a single download — higher values are faster on good connections; values above 8 can trigger YouTube rate-limiting.")
+                    }
                 }
 
                 Section {
@@ -127,15 +150,15 @@ struct SettingsScreen: View {
                         }
                     }
                     Button {
-                        // Prefer the active file; fall back to the latest historical one
-                        // so the Share button still works right after the toggle is flipped
-                        // off (writer closes the file, currentLogFileURL goes nil, but the
-                        // file is still on disk and shareable).
-                        shareLogURL = logWriter.currentLogFileURL ?? LogFileWriter.allLogFiles().first
+                        isPreparingLogToShare = true
+                        Task {
+                            defer { isPreparingLogToShare = false }
+                            shareLogURL = await logWriter.latestLogForSharing()
+                        }
                     } label: {
                         Label("Share latest log…", systemImage: "square.and.arrow.up")
                     }
-                    .disabled(LogFileWriter.allLogFiles().isEmpty)
+                    .disabled(isPreparingLogToShare || LogFileWriter.allLogFiles().isEmpty)
                     if MacIntegration.isRunningOnMac {
                         Button {
                             MacIntegration.revealInFinder(LogFileWriter.logsDirectory())
@@ -181,6 +204,7 @@ struct SettingsScreen: View {
                 }
             }
             .navigationTitle("Settings")
+            .toolbarTitleDisplayMode(.inlineLarge)
             .confirmationDialog("Reset session?", isPresented: $showingResetConfirmation, titleVisibility: .visible) {
                 Button("Reset", role: .destructive) {
                     Task { await SessionManager.shared.handleExpiredSession() }

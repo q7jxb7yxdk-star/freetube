@@ -5,10 +5,10 @@ import PythonKit
 /// Probes an arbitrary URL via yt-dlp and returns a `RemoteMedia` describing what's
 /// downloadable. Backed by `freetube_yt_dlp_extract_info` (which calls Python's
 /// `ydl.extract_info(url, download=False)`), routed through `PythonRunner.runIsolated` so
-/// the Python interpreter is only ever touched from its pinned thread (CLAUDE.md §15.1).
+/// the Python interpreter is only ever touched while the worker holds the interpreter lock.
 ///
 /// **Important:** every `PythonObject` we touch is extracted to Swift-native primitives
-/// *inside* the `runIsolated` closure — that closure runs on the Python thread, which is
+/// *inside* the `runIsolated` closure — that closure holds the interpreter lock, which is
 /// where PythonKit's reference counting is safe. Returning a `PythonObject` or capturing
 /// one in a `Task { @MainActor in ... }` block would release it on the wrong thread and
 /// crash inside `_PyInterpreterState_GET`. See `DownloadManager.runYoutubeDLDownload`'s
@@ -17,14 +17,16 @@ import PythonKit
 final class YtDlpInfoService: Sendable {
     private let log = AppLog(subsystem: "com.leshko.freetube", category: "YtDlpInfoService")
 
-    func probe(url: String) async throws -> RemoteMedia {
+    func probe(
+        url: String, useVisionOSClient: Bool = false, priority: PythonRunner.Priority = .high
+    ) async throws -> RemoteMedia {
         log.info("[probe] start url=\(url, privacy: .public)")
         let startedAt = Date()
         do {
             log.info("[probe] calling PythonRunner.runIsolated…")
-            let media = try await PythonRunner.shared.runIsolated { [log] () -> RemoteMedia in
+            let media = try await PythonRunner.shared.runIsolated(priority: priority) { [log] () -> RemoteMedia in
                 log.info("[probe] inside runIsolated; calling freetube_yt_dlp_extract_info")
-                let info = try await freetube_yt_dlp_extract_info(url: url)
+                let info = try freetube_yt_dlp_extract_info(url: url, useVisionOSClient: useVisionOSClient)
                 log.info("[probe] freetube_yt_dlp_extract_info returned; converting to RemoteMedia")
                 // For playlists yt-dlp returns `_type=playlist` with an `entries` array.
                 // v1 treats playlists as "pick the first entry" because the UI doesn't render
@@ -56,6 +58,85 @@ final class YtDlpInfoService: Sendable {
         }
     }
 
+    func youtubeSubtitles(videoID: String) async throws -> [RemoteSubtitle] {
+        try await PythonRunner.shared.runIsolated {
+            let info = try freetube_yt_dlp_extract_info(
+                url: "https://www.youtube.com/watch?v=\(videoID)", forSubtitles: true
+            )
+            return Self.subtitleTracks(in: info, key: "subtitles", automatic: false)
+                + Self.subtitleTracks(in: info, key: "automatic_captions", automatic: true)
+        }
+    }
+
+    func loadSubtitleCues(for track: RemoteSubtitle) async throws -> [PlaybackSubtitleCue] {
+        guard let url = track.url else { throw URLError(.badURL) }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(
+            for: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        )
+        guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        let cues = try Self.decodeSubtitleCues(data)
+        guard !cues.isEmpty else { throw URLError(.zeroByteResource) }
+        return cues
+    }
+
+    private nonisolated static func subtitleTracks(
+        in info: PythonObject, key: String, automatic: Bool
+    ) -> [RemoteSubtitle] {
+        guard let value = info.checking[key], let languages = Dictionary<String, PythonObject>(value) else {
+            return []
+        }
+        var seenLanguages = Set<String>()
+        return languages.keys.sorted().compactMap { language in
+            guard language != "live_chat", let variants = languages[language],
+                  let formats = Array<PythonObject>(variants) else { return nil }
+            // yt-dlp can return both a language and an "-orig" alias for the same track.
+            let code = automatic && language.hasSuffix("-orig") ? String(language.dropLast(5)) : language
+            guard !seenLanguages.contains(code) else { return nil }
+            for format in formats {
+                guard format.checking["ext"].flatMap(String.init) == "json3",
+                      let rawURL = format.checking["url"].flatMap(String.init),
+                      let url = URL(string: rawURL), url.scheme == "https",
+                      let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                      components.queryItems?.contains(where: { $0.name == "tlang" }) != true else {
+                    continue
+                }
+                seenLanguages.insert(code)
+                let name = format.checking["name"].flatMap(String.init)
+                return RemoteSubtitle(
+                    id: automatic ? "\(code)-auto" : code, langName: name ?? code,
+                    url: url, ext: "json3", isAutoGenerated: automatic
+                )
+            }
+            return nil
+        }
+    }
+
+    nonisolated static func decodeSubtitleCues(_ data: Data) throws -> [PlaybackSubtitleCue] {
+        struct Document: Decodable {
+            let events: [Event]?
+        }
+        struct Event: Decodable {
+            let tStartMs: Double?
+            let dDurationMs: Double?
+            let segs: [Segment]?
+        }
+        struct Segment: Decodable {
+            let utf8: String?
+        }
+
+        return try (JSONDecoder().decode(Document.self, from: data).events ?? []).compactMap { event in
+            guard let start = event.tStartMs, let duration = event.dDurationMs,
+                  start >= 0, duration > 0, (start + duration).isFinite,
+                  let text = event.segs?.compactMap(\.utf8).joined().trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { return nil }
+            return PlaybackSubtitleCue(start: start / 1_000, end: (start + duration) / 1_000, text: text)
+        }.sorted { $0.start < $1.start }
+    }
+
     // MARK: - Python → Swift conversion
 
     /// Runs on the Python thread. Every value coming out of `info` is converted to a Swift
@@ -65,7 +146,7 @@ final class YtDlpInfoService: Sendable {
     /// fatal-errors on missing keys, and yt-dlp's response shape varies wildly by extractor
     /// (a SoundCloud track has no `channel`; a generic image has no `formats`). A single
     /// missing key would crash the whole probe.
-    private static func convert(info: PythonObject, originalURL: String) -> RemoteMedia {
+    private nonisolated static func convert(info: PythonObject, originalURL: String) -> RemoteMedia {
         let id = info.checking["id"].flatMap(String.init) ?? UUID().uuidString
         let title = info.checking["title"].flatMap(String.init) ?? "(no title)"
         let uploader: String = {
@@ -125,11 +206,12 @@ final class YtDlpInfoService: Sendable {
         )
     }
 
-    private static func parseFormat(_ fmt: PythonObject) -> RemoteFormat? {
+    private nonisolated static func parseFormat(_ fmt: PythonObject) -> RemoteFormat? {
         let id = fmt.checking["format_id"].flatMap(String.init) ?? ""
         guard !id.isEmpty else { return nil }
 
         let urlStr = fmt.checking["url"].flatMap(String.init) ?? ""
+        let manifestURL = fmt.checking["manifest_url"].flatMap(String.init).flatMap { URL(string: $0) }
         let ext = fmt.checking["ext"].flatMap(String.init) ?? ""
 
         // yt-dlp uses the literal string "none" for absent codecs (audio-only formats have
@@ -165,9 +247,16 @@ final class YtDlpInfoService: Sendable {
             protocolKind = .unsupported
         }
 
+        let headers = fmt.checking["http_headers"].flatMap(Dictionary<String, String>.init) ?? [:]
+        let mediaHeaders = headers.filter {
+            ["user-agent", "referer", "origin"].contains($0.key.lowercased())
+        }
         return RemoteFormat(
             id: id,
             url: URL(string: urlStr),
+            manifestURL: manifestURL,
+            isHLSAudioRendition: protocolKind == .hls && manifestURL != nil
+                && vcodecRaw == "none" && acodecRaw != "none",
             ext: ext,
             width: widthRaw > 0 ? widthRaw : nil,
             height: heightRaw > 0 ? heightRaw : nil,
@@ -178,7 +267,8 @@ final class YtDlpInfoService: Sendable {
             abr: abrRaw > 0 ? abrRaw : nil,
             filesize: sizeInt > 0 ? sizeInt : nil,
             protocolKind: protocolKind,
-            rawProtocol: protocolStr
+            rawProtocol: protocolStr,
+            httpHeaders: mediaHeaders
         )
     }
 }

@@ -8,7 +8,7 @@ import UIKit
 /// this is the only practical way to capture a diagnostic trail.
 ///
 /// **How it works.** Each launch with the feature enabled opens a new file under
-/// `Documents/Logs/` named `flux-YYYYMMDDTHHmmss-v<version>-b<build>.log` and writes a
+/// `Documents/Logs/` and writes a
 /// header (app version, build, iOS version, device model, launch timestamp). Then it polls
 /// the OSLogStore every 5 seconds, filters by `subsystem == "com.leshko.freetube"`, and
 /// appends new entries to the file.
@@ -33,9 +33,25 @@ final class LogFileWriter {
     /// file couldn't be opened.
     private(set) var currentLogFileURL: URL?
 
-    @ObservationIgnored private var fileHandle: FileHandle?
-    @ObservationIgnored private var lastEntryDate: Date = .distantPast
-    @ObservationIgnored private var flushTask: Task<Void, Never>?
+    private final class LogFile {
+        let handle: FileHandle
+        var lastEntryDate = Date(timeIntervalSinceNow: -60)
+        var pendingFlush: Task<Void, Never>?
+        var isOpen = true
+
+        init(handle: FileHandle) {
+            self.handle = handle
+        }
+
+        func close() {
+            isOpen = false
+            try? handle.close()
+        }
+    }
+
+    @ObservationIgnored private var currentFile: LogFile?
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var closingTask: Task<Void, Never>?
     @ObservationIgnored private let preferences = UserPreferences()
     @ObservationIgnored private let log = AppLog(subsystem: "com.leshko.freetube", category: "LogFileWriter")
 
@@ -84,10 +100,20 @@ final class LogFileWriter {
         return docs.appendingPathComponent("Logs", isDirectory: true)
     }
 
+    /// Drain entries queued since the last poll before handing the log to the share sheet.
+    func latestLogForSharing() async -> URL? {
+        if let file = currentFile, let url = currentLogFileURL {
+            await enqueueFlush(for: file).value
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        await closingTask?.value
+        return Self.allLogFiles().first
+    }
+
     /// Removes every log file (current + historical). If logging is still enabled, opens
     /// a fresh file so the next entries have somewhere to land.
     func clearAllLogs() {
-        stop()
+        stop(drain: false)
         for url in Self.allLogFiles() {
             try? FileManager.default.removeItem(at: url)
         }
@@ -103,70 +129,79 @@ final class LogFileWriter {
         do {
             let dir = Self.logsDirectory()
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let url = dir.appendingPathComponent(Self.makeFilename())
-            FileManager.default.createFile(atPath: url.path, contents: nil)
+            let name = Self.makeFilename()
+            var url = dir.appendingPathComponent(name + ".log")
+            if FileManager.default.fileExists(atPath: url.path) {
+                url = dir.appendingPathComponent(name + "_" + UUID().uuidString + ".log")
+            }
+            guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
             let handle = try FileHandle(forWritingTo: url)
-            try handle.seekToEnd()
-            fileHandle = handle
+            // Capture recent pre-start entries, including the app's early bootstrap logs.
+            let file = LogFile(handle: handle)
+            currentFile = file
             currentLogFileURL = url
             writeHeader(to: handle)
-            // Capture the last minute of pre-start logs too — `AppEnvironment.init` runs
-            // before this on cold launch, and we want those early lines (SessionManager
-            // bootstrap, audio session setup) in the file.
-            lastEntryDate = Date(timeIntervalSinceNow: -60)
             log.info("file logging started: \(url.lastPathComponent, privacy: .public)")
 
-            flushTask = Task { [weak self] in
+            pollTask = Task { [weak self] in
                 // First flush comes near-immediately so the user doesn't stare at a
                 // header-only file for 5 seconds wondering whether logging is working.
                 // Subsequent flushes settle into the regular `flushInterval` cadence.
                 try? await Task.sleep(for: .milliseconds(500))
-                await self?.flushPass()
                 while !Task.isCancelled {
+                    await self?.enqueueFlush(for: file).value
                     try? await Task.sleep(for: Self.flushInterval)
-                    await self?.flushPass()
                 }
             }
         } catch {
             log.error("failed to start file logging: \(String(describing: error), privacy: .public)")
             currentLogFileURL = nil
-            fileHandle = nil
+            currentFile = nil
         }
     }
 
-    private func stop() {
-        flushTask?.cancel()
-        flushTask = nil
-        // Last drain so any final entries make it to disk before the file closes.
-        if fileHandle != nil {
-            Task { @MainActor in
-                await self.flushPass()
-                try? self.fileHandle?.close()
-                self.fileHandle = nil
-                self.currentLogFileURL = nil
+    private func stop(drain: Bool = true) {
+        pollTask?.cancel()
+        pollTask = nil
+        guard let file = currentFile else { return }
+        currentFile = nil
+        currentLogFileURL = nil
+        if drain {
+            let flush = enqueueFlush(for: file)
+            closingTask = Task {
+                await flush.value
+                file.close()
             }
+        } else {
+            file.close()
         }
     }
 
     // MARK: - Flush
 
-    /// Read new OSLogStore entries since `lastEntryDate` and append them to the file. The
-    /// `OSLogStore.getEntries` call can be slow on log-heavy launches (it scans the
-    /// in-memory log buffer), so it runs on a detached `.utility` task; only the file
-    /// write happens on main.
-    private func flushPass() async {
-        guard fileHandle != nil else { return }
-        let sinceDate = lastEntryDate
-        let result = await Task.detached(priority: .utility) {
-            Self.queryAndFormat(since: sinceDate)
-        }.value
-        guard !result.text.isEmpty else { return }
-        if let data = result.text.data(using: .utf8) {
-            try? fileHandle?.write(contentsOf: data)
+    /// Serialize polling, sharing and closing for each file. Each pass captures the file
+    /// it started with, so reopening logging cannot redirect a pending write or close.
+    private func enqueueFlush(for file: LogFile) -> Task<Void, Never> {
+        let previous = file.pendingFlush
+        let flush = Task {
+            await previous?.value
+            guard file.isOpen else { return }
+            let since = file.lastEntryDate
+            let result = await Task.detached(priority: .utility) {
+                Self.queryAndFormat(since: since)
+            }.value
+            guard file.isOpen, let last = result.lastDate else { return }
+            do {
+                try file.handle.write(contentsOf: Data(result.text.utf8))
+                file.lastEntryDate = last
+            } catch {
+                log.error("Could not write diagnostic log: \(error.localizedDescription, privacy: .private)")
+            }
         }
-        if let last = result.lastDate {
-            lastEntryDate = last
-        }
+        file.pendingFlush = flush
+        return flush
     }
 
     /// Pure function over the OSLogStore — runs on the detached task. Returns the
@@ -200,6 +235,7 @@ final class LogFileWriter {
     private nonisolated static func format(entry: OSLogEntryLog) -> String {
         let level: String
         switch entry.level {
+        case .undefined: level = "?"
         case .debug: level = "DEBUG"
         case .info: level = "INFO"
         case .notice: level = "NOTICE"
@@ -207,15 +243,9 @@ final class LogFileWriter {
         case .fault: level = "FAULT"
         @unknown default: level = "?"
         }
-        let ts = isoTimestampFormatter.string(from: entry.date)
+        let ts = entry.date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
         return "[\(ts)] [\(level)] [\(entry.category)] \(entry.composedMessage)\n"
     }
-
-    private nonisolated static let isoTimestampFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
 
     // MARK: - File header
 
@@ -223,12 +253,12 @@ final class LogFileWriter {
         let dateStr = filenameDateFormatter.string(from: Date())
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-        return "flux-\(dateStr)-v\(version)-b\(build).log"
+        return "flux-\(dateStr)-v\(version)-b\(build)"
     }
 
     private nonisolated static let filenameDateFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = "yyyyMMdd'T'HHmmss"
+        f.dateFormat = "yyyyMMdd'T'HHmmss.SSS"
         f.timeZone = TimeZone(identifier: "UTC")
         f.locale = Locale(identifier: "en_US_POSIX")
         return f
@@ -239,7 +269,7 @@ final class LogFileWriter {
         let info = Bundle.main.infoDictionary ?? [:]
         let version = info["CFBundleShortVersionString"] as? String ?? "?"
         let build = info["CFBundleVersion"] as? String ?? "?"
-        let launch = Self.isoTimestampFormatter.string(from: Date())
+        let launch = Date().formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
         let header = """
         =============================================
          FreeTube log

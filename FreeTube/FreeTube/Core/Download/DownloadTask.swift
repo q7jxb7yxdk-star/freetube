@@ -24,9 +24,26 @@ struct DownloadTaskSnapshot: Identifiable, Sendable {
         case failed(String)
     }
 
+    nonisolated enum TransferStage: String, Sendable {
+        case video
+        case audio
+        case merging
+        case processing
+    }
+
+    nonisolated struct TransferDetails: Sendable {
+        let completedFragments: Int?
+        let totalFragments: Int?
+        let bytesPerSecond: Int64?
+    }
+
     let id: String
     let videoID: String
     let title: String
     let state: State
     let createdAt: Date
+    var videoHeight: Int? = nil
+    var transferStage: TransferStage? = nil
+    var isProgressIndeterminate = false
+    var transferDetails: TransferDetails? = nil
 }

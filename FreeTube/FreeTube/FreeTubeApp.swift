@@ -10,10 +10,12 @@
 
 import SwiftUI
 import SwiftData
+import UIKit
 
 @main
 @available(iOS 17.0, *)
 struct FreeTubeApp: App {
+    @UIApplicationDelegateAdaptor(FreeTubeAppDelegate.self) private var appDelegate
     @State private var appEnvironment = AppEnvironment()
 
     var body: some Scene {
@@ -32,5 +34,16 @@ struct FreeTubeApp: App {
         .commands {
             MacCommands(player: appEnvironment.playerStateManager)
         }
+    }
+}
+
+@MainActor
+private final class FreeTubeAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        BackgroundDownloadCoordinator.shared.setBackgroundEventsCompletionHandler(completionHandler, identifier: identifier)
     }
 }

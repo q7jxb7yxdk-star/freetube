@@ -4,13 +4,14 @@ import UIKit
 import OSLog
 import Kingfisher
 
-/// Expanded player content presented by `LNPopupUI` when the popup bar is opened. The popup chrome
-/// (close button) is provided by the library — this view renders the surface, transport controls,
-/// metadata, and the toggleable comments / queue panel below.
+/// Playback content in the expanded `LNPopupUI` popup, with transport controls and a
+/// comments or queue panel in the standard layout.
 @available(iOS 17.0, *)
 struct FullScreenPlayer: View {
     @Environment(PlayerStateManager.self) private var player
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.scenePhase) private var scenePhase
+    @Binding var popupDidOpen: Bool
     /// Reactive list of all favorited videos so menu rendering doesn't have to fetch Core Data on
     /// every redraw (which was the bug DownloadsScreen had: per-row SQL on the main queue).
     @Query private var favorites: [FavoriteVideo]
@@ -30,6 +31,13 @@ struct FullScreenPlayer: View {
     /// File URL the user wants to hand off to another app via the system "Open in…" share sheet.
     /// Non-nil → present the activity controller; tapped row sets this, sheet dismissal clears it.
     @State private var shareFileURL: URL?
+    @State private var downloadError: ErrorState?
+    @State private var vlcSeekPosition: TimeInterval?
+    @State private var showsLandscapeControls = false
+    @State private var isEditingLandscapeSeek = false
+    @State private var showsLandscapeMoreActions = false
+    @State private var landscapeControlsActivityID = UUID()
+    @GestureState private var isHoldingVideo = false
     /// Currently-pushed channel (nil = panel mode). When non-nil, the lower section swaps the
     /// metadata + comments/queue panel for a NavigationStack rooted at `ChannelScreen`. Keeping
     /// the NavigationStack **conditionally mounted** is what makes the panel-mode background
@@ -54,108 +62,85 @@ struct FullScreenPlayer: View {
 
     enum Panel { case comments, queue }
 
+    private var showsNativeVideoSurface: Bool {
+        // A downloaded recording of a live video can still be marked as live.
+        player.isAirPlayMode || (player.currentVideo?.isLive == true
+            && player.vlcPlayback == nil && player.stagedVLCPlayback == nil)
+    }
+
     var body: some View {
-        // Single dark-blur material under EVERYTHING — status bar inset, video chrome, transport,
-        // comments, queue. Removing per-section backgrounds and using one full-screen material lets
-        // the popup read as one continuous translucent surface instead of three stacked tones.
-        //
-        // **Why the outer `GeometryReader`:** we want the video to always be full-width
-        // regardless of how wide vs tall the popup is. `.aspectRatio(16/9, .fit)` clamps the
-        // video to whichever dimension is tighter — on iPhone portrait that's always width
-        // (the screen is much taller than 16:9), but on Mac (Designed-for-iPad) and iPad
-        // landscape the window is wider than 16:9 so `.fit` height-clamps and the video sits
-        // letterboxed inside black side bars. Reading the available width via
-        // `GeometryReader` and sizing the ZStack to `proxy.size.width × width*9/16`
-        // explicitly removes the clamp — full-width on every idiom.
         GeometryReader { proxy in
+            let isLandscape = !MacIntegration.isRunningOnMac && proxy.size.width > proxy.size.height
             VStack(spacing: 0) {
-                // Pinning the ZStack to width × width*9/16 keeps the surface a stable height
-                // across .resolving → .downloading → .readyToPlay (the underlying
-                // AVPlayerViewController has zero intrinsic size while loading; the explicit
-                // frame here is what stops the layout from jumping when the user taps a queue
-                // item).
-                ZStack {
-                    Color.black
-                    PlayerSurface(player: player.player)
-                    DownloadProgressOverlay(state: player.loadState)
+                GeometryReader { videoProxy in
+                    playerViewport(size: videoProxy.size, isLandscape: isLandscape)
                 }
-                .frame(width: proxy.size.width, height: proxy.size.width * 9 / 16)
-            // Pull-down-to-dismiss starting from the video surface.
-            //
-            // `AVPlayerViewController`'s internal `UIPanGestureRecognizer`s (scrubber, system
-            // controls) consume touches before they can reach LNPopupUI's outer pan, so the
-            // library's `.popupInteractionStyle(.drag)` only works when the gesture starts on
-            // SwiftUI views below the video (comments / queue). `.simultaneousGesture` is the
-            // escape hatch: SwiftUI composes this `DragGesture` with the UIKit recognizers
-            // underneath instead of arbitrating between them, so AVPlayerViewController's
-            // controls keep working AND we can detect a downward pull and dismiss the popup
-            // imperatively. LNPopupUI animates the collapse — we just flip the binding.
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 30, coordinateSpace: .global)
-                    .onEnded { value in
-                        let mostlyDown = value.translation.height > 90
-                            && abs(value.translation.width) < value.translation.height
-                        let fastFlick = value.predictedEndTranslation.height > 180
-                        if mostlyDown || fastFlick {
-                            @Bindable var p = player
-                            p.fullScreenPresented = false
-                        }
-                    }
-            )
+                .frame(minHeight: 0, maxHeight: isLandscape ? .infinity : proxy.size.width * 9 / 16)
+                .layoutPriority(1)
 
-            transportRow
-                .padding(.vertical, 10)
-
-            Divider()
-
-            if let video = player.currentVideo {
-                // **Two render modes for the lower section, picked by `pushedChannel`:**
-                //
-                // 1. **Panel mode (default, channel == nil):** plain ScrollView, NO
-                //    NavigationStack. The outer VStack's `.background { thinMaterial }` paints
-                //    behind it directly — exactly the same backdrop the transport row above
-                //    shows. This is what makes the visual treatment consistent.
-                //
-                // 2. **Channel-pushed mode (channel != nil):** NavigationStack rooted at
-                //    `ChannelScreen`, with its own thinMaterial inside since the stack's UIKit
-                //    container paints opaque. Channel's own internal NavigationLinks (to
-                //    ChannelTabScreen / PlaylistScreen) push further into this stack.
-                //
-                // The previous version kept the NavigationStack mounted in both modes — that
-                // forced us to paint an inner thinMaterial under the comments/queue panel,
-                // which stacked on top of the stack's opaque container and read noticeably
-                // darker than the transport row. Mounting the stack only when needed fixes it.
-                Group {
-                    if let channel = pushedChannel {
-                        channelStack(channel)
-                    } else {
-                        panel(video)
-                    }
+                if !isLandscape {
+                    playbackControls(showsPanel: true)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(2)
                 }
-                // Reset description state, (best-effort) prefetch the snippet, AND pop any
-                // pushed channel screen whenever the user picks a new video — otherwise tapping
-                // the next video in the queue would leave a stale channel push on screen.
-                .onChange(of: video.id, initial: true) { _, _ in
-                    details = nil
-                    isDetailsExpanded = false
-                    pushedChannel = nil
-                    channelPath = NavigationPath()
-                    prefetchDescriptionIfAvailable(for: video)
+
+                if let channel = pushedChannel, player.currentVideo != nil {
+                    // Keep the stack mounted and laid out while landscape playback hides it.
+                    // Its view-based navigation links hold the active channel subpage.
+                    channelStack(channel)
+                        .frame(minHeight: 44)
+                        .frame(height: isLandscape ? proxy.size.height : nil)
+                        .frame(height: isLandscape ? 0 : nil)
+                        .opacity(isLandscape ? 0 : 1)
+                        .allowsHitTesting(!isLandscape)
+                        .accessibilityHidden(isLandscape)
+                } else if !isLandscape, let video = player.currentVideo {
+                    panel(video)
+                        .frame(minHeight: 44)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .safeAreaInset(edge: .bottom, spacing: isLandscape ? 0 : nil) {
+                if !isLandscape {
+                    closeFullScreenButton
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 8)
+                }
+            }
+            .background {
+                if isLandscape {
+                    Color.black.ignoresSafeArea()
+                } else {
+                    Rectangle().fill(.thinMaterial).ignoresSafeArea()
+                }
+            }
+            .statusBarHidden(isLandscape)
+            .onChange(of: isLandscape) { showsLandscapeControls = false }
         }
-        // One continuous material under EVERYTHING, including the top safe-area inset (status bar).
-        // VStack content still respects safe area; only the material extends behind the inset.
-        .background {
-            Rectangle()
-                .fill(.thinMaterial)
-                .ignoresSafeArea()
-        }
-        // Ensure the system status bar stays visible and gets light-content (white) glyphs against
-        // the dark material. LNPopupUI's `LNPopupContentHostingController` is a UIHostingController
-        // subclass that doesn't override status bar style, so SwiftUI's colorScheme drives it.
         .preferredColorScheme(.dark)
-        .statusBarHidden(false)
+        .onChange(of: player.fullScreenPresented) {
+            if !player.fullScreenPresented {
+                showsLandscapeControls = false
+                player.endPlaybackBoost()
+            }
+        }
+        .onChange(of: popupDidOpen) {
+            if !popupDidOpen { player.endPlaybackBoost() }
+        }
+        .onChange(of: scenePhase) {
+            if scenePhase != .active { player.endPlaybackBoost() }
+        }
+        .onDisappear { player.endPlaybackBoost() }
+        .onChange(of: player.currentVideo?.id, initial: true) {
+            details = nil
+            isDetailsExpanded = false
+            pushedChannel = nil
+            channelPath = NavigationPath()
+            if let video = player.currentVideo { prefetchDescriptionIfAvailable(for: video) }
+        }
+        .task(id: player.fullScreenPresented && player.canLoadYouTubeSubtitles ? player.currentVideo?.id : nil) {
+            player.preloadYouTubeSubtitles()
+        }
         // Presents UIActivityViewController for the "Open in…" menu action. Wrapping shareFileURL
         // in a `Binding<Bool>` that flips when the URL is set/cleared so the sheet lifecycle
         // matches the user's intent.
@@ -172,33 +157,268 @@ struct FullScreenPlayer: View {
         .sheet(item: $addToPlaylistVideo) { video in
             AddToPlaylistSheet(videoID: video.id, videoTitle: video.title)
         }
-        // Pull-down-to-dismiss is handled by LNPopupUI via `.popupInteractionStyle(...)` in
-        // RootView. We don't install a custom DragGesture here — it would race with the system
-        // gesture arbitration the popup hosts (and with AVPlayerViewController's own touch
-        // handling once the video surface goes interactive). That was the bug where the
-        // expanded player wouldn't visibly follow the finger during a downward swipe once
-        // playback started; the close was only happening on touch-up.
+        .alert("Download", isPresented: Binding(
+            get: { downloadError != nil },
+            set: { if !$0 { downloadError = nil } }
+        ), presenting: downloadError) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { error in
+            Text(error.message)
+        }
+        .alert("Couldn't change resolution", isPresented: Binding(
+            get: { player.resolutionChangeFailed },
+            set: { player.resolutionChangeFailed = $0 }
+        )) {
+            Button("OK", role: .cancel) {}
+        }
+        .alert("Couldn't switch playback for AirPlay", isPresented: Binding(
+            get: { player.airPlayHandoffFailed },
+            set: { player.airPlayHandoffFailed = $0 }
+        )) {
+            Button("OK", role: .cancel) {}
+        }
+        .alert("Couldn't load YouTube subtitles", isPresented: Binding(
+            get: { player.youtubeSubtitleLoadFailed },
+            set: { player.youtubeSubtitleLoadFailed = $0 }
+        )) {
+            Button("OK", role: .cancel) {}
+        }
+    }
 
-        // Make the VStack fill the GeometryReader's bounds. Without this, the VStack only
-        // claims the natural content height (video + transport + divider + panel intrinsic
-        // height) and the `.background { thinMaterial }` doesn't extend below that. On
-        // smaller-than-content windows (Mac shrunk) this is invisible; on larger ones
-        // (Mac maximized) you'd see an unfilled gap below the panel.
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        // Bottom-anchored Close button. The button itself is the glass surface
-        // (`.buttonStyle(.glass)` on iOS 26), centered with transparent space around it so
-        // the popup's `thinMaterial` background reads through on either side. `.safeAreaInset`
-        // pushes the panel's ScrollView content up so nothing gets stuck behind the button,
-        // and the inset respects the bottom home-indicator / window safe area automatically.
-        .safeAreaInset(edge: .bottom) {
-            HStack {
-                Spacer()
-                closeFullScreenButton
-                Spacer()
+    private func playerViewport(size: CGSize, isLandscape: Bool) -> some View {
+        let width = min(size.width, size.height * 16 / 9)
+        let videoSize = isLandscape ? size : CGSize(width: width, height: width * 9 / 16)
+        // Keep one renderer mounted and let it fit the source to the full viewport in landscape.
+        return videoSurface(size: videoSize)
+            .overlay(alignment: .bottom) {
+                if !isLandscape { youtubeSubtitle }
             }
-            .padding(.bottom, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                videoTapGesture(viewportSize: size, videoSize: videoSize, isLandscape: isLandscape),
+                including: showsNativeVideoSurface ? .subviews : .all
+            )
+            .simultaneousGesture(
+                TapGesture().onEnded { showsLandscapeControls.toggle() },
+                including: isLandscape && showsNativeVideoSurface ? .all : .subviews
+            )
+            .accessibilityActions {
+                if isLandscape {
+                    Button("Show or hide playback controls") { showsLandscapeControls.toggle() }
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if isLandscape {
+                    VStack(spacing: 0) {
+                        youtubeSubtitle
+                        if showsLandscapeControls && !showsNativeVideoSurface {
+                            let autoHideID = isEditingLandscapeSeek || showsLandscapeMoreActions
+                                ? nil : landscapeControlsActivityID
+                            playbackControls(showsPanel: false)
+                                .background(.black.opacity(0.8))
+                                .contentShape(Rectangle())
+                                .simultaneousGesture(TapGesture().onEnded {
+                                    landscapeControlsActivityID = UUID()
+                                })
+                                .task(id: autoHideID) {
+                                    guard let autoHideID else { return }
+                                    try? await Task.sleep(for: .seconds(5))
+                                    guard !Task.isCancelled, !isEditingLandscapeSeek, !showsLandscapeMoreActions,
+                                          landscapeControlsActivityID == autoHideID else { return }
+                                    showsLandscapeControls = false
+                                }
+                                .onDisappear { showsLandscapeMoreActions = false }
+                        }
+                    }
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if isLandscape && showsLandscapeControls {
+                    closeFullScreenButton
+                        .padding(8)
+                }
+            }
+    }
+
+    private func videoTapGesture(viewportSize: CGSize, videoSize: CGSize, isLandscape: Bool) -> some Gesture {
+        let videoFrame = CGRect(
+            x: (viewportSize.width - videoSize.width) / 2,
+            y: (viewportSize.height - videoSize.height) / 2,
+            width: videoSize.width,
+            height: videoSize.height
+        )
+
+        return SpatialTapGesture(count: 2)
+            .onEnded { tap in
+                guard popupDidOpen, player.loadState == .readyToPlay,
+                      player.duration.isFinite, player.duration > 0,
+                      videoFrame.contains(tap.location) else { return }
+                player.seekRelative(by: tap.location.x < videoFrame.midX ? -10 : 10)
+                if isLandscape && showsLandscapeControls {
+                    landscapeControlsActivityID = UUID()
+                }
+            }
+            .exclusively(before: TapGesture().onEnded {
+                if isLandscape { showsLandscapeControls.toggle() }
+            })
+    }
+
+    private func videoSurface(size: CGSize) -> some View {
+        ZStack {
+            Color.black
+            if popupDidOpen, player.vlcPlayback != nil || player.stagedVLCPlayback != nil {
+                VLCKitSurface(
+                    activeDrawable: player.vlcPlayback?.drawable,
+                    stagedDrawable: player.stagedVLCPlayback?.drawable,
+                    isCurrentHost: { popupDidOpen },
+                    canStartPlayback: { [weak player] in player?.fullScreenPresented == true }
+                )
+                .allowsHitTesting(false)
+                // Cover the staging renderer until it becomes the active surface.
+                .overlay {
+                    if player.vlcPlayback == nil { Color.black.allowsHitTesting(false) }
+                }
+            }
+            if showsNativeVideoSurface {
+                PlayerSurface(player: player.player)
+            }
+            PlaybackStatusOverlay(state: player.loadState)
         }
+        .frame(width: size.width, height: size.height)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.5)
+                .sequenced(before: DragGesture(minimumDistance: 0))
+                .updating($isHoldingVideo) { value, isHolding, _ in
+                    if case .second(true, _) = value { isHolding = true }
+                },
+            including: showsNativeVideoSurface ? .none : .all
+        )
+        .onChange(of: isHoldingVideo) { _, isHolding in
+            if isHolding, popupDidOpen, scenePhase == .active {
+                player.beginPlaybackBoost()
+            } else {
+                player.endPlaybackBoost()
+            }
         }
+        .overlay(alignment: .top) {
+            if player.isHoldingPlaybackBoost {
+                Text(verbatim: "2×")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.75), in: Capsule())
+                    .padding(.top, 12)
+                    .allowsHitTesting(false)
+            }
+        }
+        // Pull-down-to-dismiss starting from the video surface.
+        //
+        // `AVPlayerViewController`'s internal `UIPanGestureRecognizer`s (scrubber, system
+        // controls) consume touches before they can reach LNPopupUI's outer pan, so the
+        // library's `.popupInteractionStyle(.drag)` only works when the gesture starts on
+        // SwiftUI views below the video (comments / queue). `.simultaneousGesture` is the
+        // escape hatch: SwiftUI composes this `DragGesture` with the UIKit recognizers
+        // underneath instead of arbitrating between them, so AVPlayerViewController's
+        // controls keep working AND we can detect a downward pull and dismiss the popup
+        // imperatively. LNPopupUI animates the collapse — we just flip the binding.
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 30, coordinateSpace: .global)
+                .onEnded { value in
+                    let mostlyDown = value.translation.height > 90
+                        && abs(value.translation.width) < value.translation.height
+                    let fastFlick = value.predictedEndTranslation.height > 180
+                    if mostlyDown || fastFlick {
+                        @Bindable var p = player
+                        p.fullScreenPresented = false
+                    }
+                }
+        )
+    }
+
+    @ViewBuilder
+    private var youtubeSubtitle: some View {
+        if let subtitle = player.youtubeSubtitleText {
+            Text(verbatim: subtitle)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .shadow(color: .black, radius: 2, x: 0, y: 1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func playbackControls(showsPanel: Bool) -> some View {
+        VStack(spacing: 0) {
+            let duration = player.duration
+            if player.vlcPlayback != nil, player.loadState == .readyToPlay, duration.isFinite, duration > 0 {
+                let seekPosition = Binding(
+                    get: { min(duration, max(0, vlcSeekPosition ?? player.elapsed)) },
+                    set: { vlcSeekPosition = $0 }
+                )
+                let positionText = playbackTimeString(seekPosition.wrappedValue)
+                let durationText = playbackTimeString(duration)
+
+                VStack(spacing: 2) {
+                    Slider(value: seekPosition, in: 0...duration) { editing in
+                        if !showsPanel {
+                            isEditingLandscapeSeek = editing
+                            if !editing { landscapeControlsActivityID = UUID() }
+                        }
+                        if !editing, let position = vlcSeekPosition {
+                            vlcSeekPosition = nil
+                            player.seek(to: position)
+                        }
+                    }
+                    .accessibilityLabel(Text("Playback"))
+                    .accessibilityValue(Text("\(positionText) of \(durationText)"))
+
+                    HStack {
+                        Text(verbatim: positionText)
+                            .accessibilityHidden(true)
+                        Spacer()
+                        if let percent = player.bufferingPercent {
+                            Text("Buffering \((Double(percent) / 100).formatted(.percent))")
+                            Spacer()
+                        }
+                        Text(verbatim: durationText)
+                            .accessibilityHidden(true)
+                    }
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .onDisappear {
+                    vlcSeekPosition = nil
+                    if !showsPanel { isEditingLandscapeSeek = false }
+                }
+            }
+
+            if player.isAirPlayMode {
+                airPlayControls
+            }
+
+            transportRow(showsPanelToggle: showsPanel)
+                .padding(.vertical, 10)
+
+            if showsPanel { Divider() }
+        }
+    }
+
+    private func playbackTimeString(_ time: TimeInterval) -> String {
+        let total = Int(time)
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%d:%02d", minutes, seconds)
     }
 
     // MARK: - Close button
@@ -289,16 +509,6 @@ struct FullScreenPlayer: View {
                 // while the panel-mode comments/queue area keeps the popup's outer thinMaterial.
                 .background {
                     Color.black.ignoresSafeArea()
-                }
-                // Reserve room for the player's outer bottom Close button so the last
-                // ChannelScreen row isn't hidden behind the glass capsule. The outer
-                // `.safeAreaInset(edge: .bottom)` (line ~193) reserves it on the outermost
-                // container, but the NavigationStack inside `channelStack` creates a fresh
-                // UIHostingController whose internal `List` ignores that ancestor inset
-                // — same propagation gap the playback-queue panel hit. Mirroring the inset
-                // here lifts the List's content above the Close button.
-                .safeAreaInset(edge: .bottom) {
-                    Color.clear.frame(height: Self.closeButtonReserveHeight)
                 }
 
             Button {
@@ -510,55 +720,80 @@ struct FullScreenPlayer: View {
 
     // MARK: - Transport
 
-    @ViewBuilder
-    private var transportRow: some View {
+    private var airPlayControls: some View {
+        HStack {
+            AirPlayRoutePicker()
+                .frame(width: 44, height: 44)
+            if player.isExternalPlaybackActive {
+                Text("AirPlay connected")
+            } else {
+                Text("Choose an AirPlay device")
+            }
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 12)
+    }
+
+    private func transportRow(showsPanelToggle: Bool) -> some View {
+        func performAction(_ action: () -> Void) {
+            if !showsPanelToggle { landscapeControlsActivityID = UUID() }
+            action()
+        }
+
         // Flexible `Spacer()`s on both outer ends AND between every adjacent pair so every gap
         // — edge-to-button and button-to-button — sizes itself to the same width. Keeps the
         // optical rhythm even across device widths instead of the previous mixed model (fixed
         // 24pt between the 5 center buttons + flexible to the side buttons).
-        HStack(spacing: 0) {
+        return HStack(spacing: 0) {
             Spacer(minLength: 0)
 
-            moreActionsMenu
+            moreActionsButton(isLandscape: !showsPanelToggle)
 
             Spacer(minLength: 0)
 
-            Button { player.playPrevious() } label: {
+            Button { performAction { player.playPrevious() } } label: {
                 Image(systemName: "backward.fill").font(.title3)
             }
             .disabled(!hasPrevious)
 
             Spacer(minLength: 0)
 
-            Button { player.seekRelative(by: -15) } label: {
+            Button { performAction { player.seekRelative(by: -15) } } label: {
                 Image(systemName: "gobackward.15").font(.title3)
             }
 
             Spacer(minLength: 0)
 
-            Button { player.togglePlayPause() } label: {
-                Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 48))
+            Button { performAction { player.togglePlayPause() } } label: {
+                if player.isWaitingForVideoResume {
+                    ProgressView()
+                        .frame(width: 48, height: 48)
+                } else {
+                    Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 48))
+                }
             }
+            .accessibilityLabel(player.isPlaying || player.isWaitingForVideoResume ? Text("Pause") : Text("Play"))
 
             Spacer(minLength: 0)
 
-            Button { player.seekRelative(by: 15) } label: {
+            Button { performAction { player.seekRelative(by: 15) } } label: {
                 Image(systemName: "goforward.15").font(.title3)
             }
 
             Spacer(minLength: 0)
 
-            Button { player.playNext() } label: {
+            Button { performAction { player.playNext() } } label: {
                 Image(systemName: "forward.fill").font(.title3)
             }
             .disabled(!hasNext)
 
             Spacer(minLength: 0)
 
-            queueToggleButton
-
-            Spacer(minLength: 0)
+            if showsPanelToggle {
+                queueToggleButton
+                Spacer(minLength: 0)
+            }
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 12)
@@ -576,74 +811,183 @@ struct FullScreenPlayer: View {
 
     // MARK: - More-actions menu (three dots)
 
-    @ViewBuilder
-    private var moreActionsMenu: some View {
-        Menu {
-            if let video = player.currentVideo {
-                Button {
-                    if let url = watchURL(video) {
-                        UIApplication.shared.open(url)
-                    }
-                } label: {
-                    Label("Open in browser", systemImage: "safari")
-                }
-                // System "Open in…" share sheet for the downloaded mp4 — only shown when the file
-                // is already on disk. We avoid `ShareLink` here because for `file://` URLs inside
-                // a `Menu` it sometimes serializes the URL as text and the share sheet doesn't
-                // show the apps that handle the mp4 UTType. Going through `UIActivityViewController`
-                // directly is the reliable path for file activity items.
-                if let localFile = DownloadManager.shared.localFile(for: video.id) {
-                    Button {
-                        shareFileURL = localFile
-                    } label: {
-                        Label("Open in…", systemImage: "square.and.arrow.up")
-                    }
-                }
-                Button {
-                    if let url = watchURL(video) {
-                        UIPasteboard.general.string = url.absoluteString
-                    }
-                } label: {
-                    Label("Copy URL", systemImage: "link")
-                }
-                Button {
-                    UIPasteboard.general.string = watchURLAtCurrentTime(video).absoluteString
-                } label: {
-                    Label("Copy URL at current time", systemImage: "clock")
-                }
-                // Favorites + add-to-playlist are auth-gated. When signed out, both actions
-                // are hidden — the YouTube endpoints they call would just throw
-                // `.notAuthenticated` and the user would see a useless error toast.
-                if isSignedIn {
-                    Divider()
-                    Button {
-                        toggleFavorite(video)
-                    } label: {
-                        if isFavorite(video) {
-                            Label("Remove from favorites", systemImage: "hand.thumbsup.fill")
-                        } else {
-                            Label("Add to favorites", systemImage: "hand.thumbsup")
-                        }
-                    }
-                    Button {
-                        addToPlaylistVideo = video
-                    } label: {
-                        Label("Add to playlist", systemImage: "text.badge.plus")
-                    }
-                }
-                if DownloadManager.shared.localFile(for: video.id) != nil {
-                    Divider()
-                    Button(role: .destructive) {
-                        DownloadManager.shared.deleteDownloaded(videoID: video.id, context: modelContext)
-                    } label: {
-                        Label("Remove downloaded file", systemImage: "trash")
+    private func moreActionsButton(isLandscape: Bool) -> some View {
+        Image(systemName: "ellipsis.circle")
+            .font(.title2)
+            .accessibilityHidden(true)
+            .overlay {
+                PlayerMoreActionsButton(makeItems: makeMoreActions) { isPresented in
+                    if isLandscape {
+                        landscapeControlsActivityID = UUID()
+                        showsLandscapeMoreActions = isPresented
                     }
                 }
             }
-        } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(.title2)
+    }
+
+    private func makeMoreActions() -> [UIMenuElement] {
+        guard let video = player.currentVideo else { return [] }
+
+        var playback: [UIMenuElement] = [
+            resolutionMenu,
+            playbackTrackMenu(.audio, title: "Audio track", systemImage: "speaker.wave.2"),
+            subtitleMenu,
+            playbackSpeedMenu
+        ]
+        if player.isAirPlayMode {
+            playback.append(menuAction("Play on This Device", image: "play.rectangle") { player.stopAirPlay() })
+        } else if player.canUseAirPlay {
+            playback.append(menuAction("AirPlay", image: "airplayvideo") { player.startAirPlay() })
         }
+
+        var videoActions: [UIMenuElement] = [
+            menuAction("Open in browser", image: "safari") {
+                if let url = watchURL(video) { UIApplication.shared.open(url) }
+            }
+        ]
+        let localFile = DownloadManager.shared.localFile(for: video.id)
+        if let localFile {
+            videoActions.append(menuAction("Open in…", image: "square.and.arrow.up") { shareFileURL = localFile })
+        } else if !player.isFromURLFile {
+            let isDownloading = DownloadManager.shared.isDownloading(videoID: video.id)
+            videoActions.append(menuAction(
+                isDownloading ? "Downloading · see Downloads tab" : "Download",
+                image: "arrow.down.circle",
+                attributes: isDownloading ? .disabled : []
+            ) {
+                VideoDownloadMenuButton.startDownload(video: video) { downloadError = $0 }
+            })
+        }
+        videoActions.append(menuAction("Copy URL", image: "link") {
+            if let url = watchURL(video) { UIPasteboard.general.string = url.absoluteString }
+        })
+        videoActions.append(menuAction("Copy URL at current time", image: "clock") {
+            UIPasteboard.general.string = watchURLAtCurrentTime(video).absoluteString
+        })
+
+        var groups: [UIMenuElement] = [
+            UIMenu(options: .displayInline, children: playback),
+            UIMenu(options: .displayInline, children: videoActions)
+        ]
+        if isSignedIn {
+            let favorite = isFavorite(video)
+            groups.append(UIMenu(options: .displayInline, children: [
+                menuAction(
+                    favorite ? "Remove from favorites" : "Add to favorites",
+                    image: favorite ? "hand.thumbsup.fill" : "hand.thumbsup"
+                ) { toggleFavorite(video) },
+                menuAction("Add to playlist", image: "text.badge.plus") { addToPlaylistVideo = video }
+            ]))
+        }
+        if localFile != nil {
+            groups.append(UIMenu(options: .displayInline, children: [
+                menuAction("Remove downloaded file", image: "trash", attributes: .destructive) {
+                    DownloadManager.shared.deleteDownloaded(videoID: video.id, context: modelContext)
+                }
+            ]))
+        }
+        return groups
+    }
+
+    private var subtitleMenu: UIMenuElement {
+        guard player.canLoadYouTubeSubtitles else {
+            return playbackTrackMenu(.subtitle, title: "Subtitles", systemImage: "captions.bubble")
+        }
+
+        let streamTracks = player.trackMenu(for: .subtitle)
+        let isOff = player.selectedYouTubeSubtitleID == nil && streamTracks?.tracks.contains(where: \.isSelected) != true
+        var actions = [menuAction("Off", selected: isOff) { player.turnOffSubtitles() }]
+
+        if player.isLoadingYouTubeSubtitleTrack || player.youtubeSubtitleListState == .idle
+            || player.youtubeSubtitleListState == .loading {
+            actions.append(menuAction("Loading YouTube subtitles…", attributes: .disabled))
+        } else if player.youtubeSubtitleListState == .failed {
+            actions.append(menuAction("Retry loading YouTube subtitles") { player.findYouTubeSubtitles() })
+        } else if player.youtubeSubtitleListState == .unavailable {
+            actions.append(menuAction("No YouTube subtitles available", attributes: .disabled))
+        } else {
+            actions += player.youtubeSubtitleTracks.map { track in
+                let name = track.langName ?? track.id
+                let title = track.isAutoGenerated ? String(localized: "\(name) (auto-generated)") : name
+                return UIAction(title: title, state: player.selectedYouTubeSubtitleID == track.id ? .on : .off) { _ in
+                    player.selectYouTubeSubtitle(track.id)
+                }
+            }
+        }
+
+        return UIMenu(title: String(localized: "Subtitles"), image: UIImage(systemName: "captions.bubble"), children: actions)
+    }
+
+    private func playbackTrackMenu(
+        _ kind: PlaybackTrackKind,
+        title: LocalizedStringResource,
+        systemImage: String
+    ) -> UIMenuElement {
+        guard let options = player.trackMenu(for: kind) else {
+            return menuAction(title, image: systemImage, attributes: .disabled)
+        }
+
+        var actions = options.tracks.map { track in
+            UIAction(title: track.title, state: track.isSelected ? .on : .off) { _ in options.select(track.id) }
+        }
+        if options.allowsOff {
+            actions.insert(menuAction("Off", selected: !options.tracks.contains(where: \.isSelected)) {
+                options.select(nil)
+            }, at: 0)
+        }
+        return UIMenu(title: String(localized: title), image: UIImage(systemName: systemImage), children: actions)
+    }
+
+    private var playbackSpeedMenu: UIMenuElement {
+        let presets: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2]
+        let current = player.playbackSpeed
+        let speeds = presets.contains(current) ? presets : (presets + [current]).sorted()
+        guard player.canChangePlaybackOptions else {
+            return menuAction("Playback speed", image: "speedometer", attributes: .disabled)
+        }
+
+        let actions = speeds.map { speed in
+            UIAction(title: "\(speed.formatted(.number.precision(.fractionLength(0...2))))×",
+                     state: speed == current ? .on : .off) { _ in
+                player.changePlaybackSpeed(to: speed)
+            }
+        }
+        return UIMenu(title: String(localized: "Playback speed"), image: UIImage(systemName: "speedometer"), children: actions)
+    }
+
+    private var resolutionMenu: UIMenuElement {
+        let options = player.streamResolutionOptions
+        let title: LocalizedStringResource
+        if let resolution = player.playbackResolution {
+            title = "Resolution · \(resolution)p"
+        } else {
+            title = options.isEmpty ? "Resolution unavailable" : "Resolution"
+        }
+        guard !options.isEmpty else { return menuAction(title, attributes: .disabled) }
+
+        let selection = player.selectedStreamResolution
+        var actions = [menuAction("Follow settings", selected: selection == nil) { player.changeStreamResolution(to: nil) }]
+        actions += options.map { resolution in
+            UIAction(title: "\(resolution)p", state: selection == resolution ? .on : .off) { _ in
+                player.changeStreamResolution(to: resolution)
+            }
+        }
+        return UIMenu(title: String(localized: title), image: UIImage(systemName: "tv"), children: actions)
+    }
+
+    private func menuAction(
+        _ title: LocalizedStringResource,
+        image: String? = nil,
+        attributes: UIMenuElement.Attributes = [],
+        selected: Bool = false,
+        action: @escaping () -> Void = {}
+    ) -> UIAction {
+        UIAction(
+            title: String(localized: title),
+            image: image.flatMap { UIImage(systemName: $0) },
+            attributes: attributes,
+            state: selected ? .on : .off
+        ) { _ in action() }
     }
 
     /// True when `AuthState` reports a logged-in session. Drives auth-gated visibility of the
@@ -790,12 +1134,6 @@ struct FullScreenPlayer: View {
     /// occupies 64pt of vertical space in the List.
     private static let queueRowHeight: CGFloat = 56
 
-    /// Approximate bottom footprint of the player's Close button (label vertical padding +
-    /// glass-button chrome + the wrapping HStack's `.padding(.bottom, 8)`). Used to inset
-    /// any pushed channel/playlist content via `.safeAreaInset(edge: .bottom)` so the last
-    /// row isn't hidden behind the close pill. SwiftUI adds the home-indicator safe area
-    /// on top of this automatically — we only need to reserve the button height itself.
-    private static let closeButtonReserveHeight: CGFloat = 56
     /// Per-row footprint including insets, used by `queueListHeight` below.
     private static let queueRowFootprint: CGFloat = queueRowHeight + 8 // 4pt top + 4pt bottom insets
 
@@ -861,15 +1199,7 @@ struct FullScreenPlayer: View {
                     // Thumbnail with duration badge in the bottom-right corner — same affordance
                     // YouTube uses on its own video tiles. Costs no extra row height.
                     ZStack(alignment: .bottomTrailing) {
-                        KFImage(video.thumbnailURL)
-                            .thumbnail(size: CGSize(width: 80, height: 45)) {
-                                Color.gray.opacity(0.2)
-                            }
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 80, height: 45)
-                            .clipped()
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                        queueThumbnail(for: video)
 
                         if !video.durationString.isEmpty {
                             Text(video.durationString)
@@ -912,11 +1242,94 @@ struct FullScreenPlayer: View {
         }
     }
 
+    private func queueThumbnail(for video: Video) -> some View {
+        Group {
+            if video.thumbnailURL == nil, let image = savedQueueArtwork(for: video.id) {
+                Image(uiImage: image)
+                    .resizable()
+            } else {
+                let url = video.thumbnailURL ?? (
+                    video.id.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil
+                        ? Mappers.canonicalThumbnailURL(for: video.id) : nil
+                )
+                KFImage(url)
+                    .thumbnail(size: CGSize(width: 80, height: 45)) {
+                        Color.gray.opacity(0.2)
+                    }
+                    .resizable()
+            }
+        }
+        .scaledToFill()
+        .frame(width: 80, height: 45)
+        .clipped()
+        .overlay(alignment: .bottom) { ThumbnailWatchProgress(video: video) }
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+    }
+
+    private func savedQueueArtwork(for videoID: String) -> UIImage? {
+        if player.currentVideo?.id == videoID, let artwork = player.currentArtwork {
+            return artwork
+        }
+        return DownloadsStore.shared.thumbnail(forVideoID: videoID).flatMap { UIImage(data: $0) }
+    }
+
     /// "Channel • 1.2M views" for the queue row's second line. Drops the dot if either side is
     /// missing so we never render a dangling separator.
     private func queueRowMetadata(for video: Video) -> String {
         [video.channelName, video.viewCountString]
             .filter { !$0.isEmpty }
             .joined(separator: " • ")
+    }
+}
+
+private struct PlayerMoreActionsButton: UIViewRepresentable {
+    let makeItems: () -> [UIMenuElement]
+    let onPresentationChange: (Bool) -> Void
+
+    func makeUIView(context: Context) -> MenuButton {
+        let button = MenuButton(type: .system)
+        button.isAccessibilityElement = true
+        button.accessibilityLabel = String(localized: "More actions")
+        button.showsMenuAsPrimaryAction = true
+        button.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak button] completion in
+            completion(button?.makeItems() ?? [])
+        }])
+        return button
+    }
+
+    func updateUIView(_ button: MenuButton, context: Context) {
+        button.makeItems = makeItems
+        button.onPresentationChange = onPresentationChange
+    }
+
+    static func dismantleUIView(_ button: MenuButton, coordinator: ()) {
+        button.onPresentationChange = { _ in }
+    }
+
+    final class MenuButton: UIButton {
+        var makeItems: () -> [UIMenuElement] = { [] }
+        var onPresentationChange: (Bool) -> Void = { _ in }
+
+        override func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            willDisplayMenuFor configuration: UIContextMenuConfiguration,
+            animator: (any UIContextMenuInteractionAnimating)?
+        ) {
+            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+            onPresentationChange(true)
+        }
+
+        override func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            willEndFor configuration: UIContextMenuConfiguration,
+            animator: (any UIContextMenuInteractionAnimating)?
+        ) {
+            super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
+            if let animator {
+                animator.addCompletion { [weak self] in self?.onPresentationChange(false) }
+            } else {
+                onPresentationChange(false)
+            }
+        }
     }
 }

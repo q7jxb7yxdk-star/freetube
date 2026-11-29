@@ -1,106 +1,162 @@
 import Foundation
-import BackgroundTasks
 import OSLog
 
-/// Bridges `URLSessionDownloadDelegate` callbacks and `BGProcessingTaskRequest` so user-initiated
-/// downloads survive backgrounding.
-///
-/// Per CLAUDE.md §10:
-/// - Use `URLSession.background(withIdentifier:)`.
-/// - Register a `BGProcessingTaskRequest` for resumed downloads on next launch.
-///
-/// Integration glue (call sites the project must wire up):
-/// 1. In `FreeTubeApp.init`, call `BackgroundDownloadCoordinator.shared.registerBackgroundTasks()`.
-/// 2. Add the background-task identifier to `Info.plist` under `BGTaskSchedulerPermittedIdentifiers`.
-/// 3. In the app delegate's `handleEventsForBackgroundURLSession`, forward the completion handler to
-///    `BackgroundDownloadCoordinator.shared.setBackgroundEventsCompletionHandler(_:identifier:)`.
-@available(iOS 17.0, *)
+/// Runs individual media transfers in the system's background URL session.
+@MainActor
 final class BackgroundDownloadCoordinator: NSObject {
     static let shared = BackgroundDownloadCoordinator()
 
-    static let sessionIdentifier = "com.leshko.freetube.downloads"
-    static let bgTaskIdentifier = "com.leshko.freetube.resume-downloads"
+    private static let sessionIdentifier = "com.leshko.freetube.downloads"
 
-    private let log = AppLog(subsystem: "com.leshko.freetube", category: "BGDownloads")
-    private var backgroundCompletionHandler: (() -> Void)?
+    private struct Transfer {
+        let destination: URL
+        let continuation: CheckedContinuation<Void, Error>
+        let progress: @MainActor (Int, Int) -> Void
+        var fileResult: Result<Void, Error>?
+    }
 
-    lazy var session: URLSession = {
-        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
-        config.isDiscretionary = false
-        config.sessionSendsLaunchEvents = true
-        config.allowsCellularAccess = true
-        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    private var transfers: [Int: Transfer] = [:]
+    private var backgroundCompletionHandlers: [() -> Void] = []
+    private let log = Logger(subsystem: "com.leshko.freetube", category: "BGDownloads")
+
+    private lazy var session: URLSession = {
+        let configuration = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
+        configuration.isDiscretionary = false
+        configuration.sessionSendsLaunchEvents = true
+        // Each request can further restrict cellular access.
+        configuration.allowsCellularAccess = true
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
     }()
 
     private override init() {
         super.init()
     }
 
-    // MARK: - BG task lifecycle
-
-    func registerBackgroundTasks() {
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: Self.bgTaskIdentifier,
-            using: nil
-        ) { [weak self] task in
-            self?.handle(task: task as? BGProcessingTask)
-        }
-        scheduleNextBackgroundTask()
-    }
-
-    func scheduleNextBackgroundTask() {
-        let request = BGProcessingTaskRequest(identifier: Self.bgTaskIdentifier)
-        request.requiresNetworkConnectivity = true
-        request.requiresExternalPower = false
-        do {
-            try BGTaskScheduler.shared.submit(request)
-            log.info("Scheduled BG processing task")
-        } catch {
-            log.error("Failed to schedule BG task: \(String(describing: error), privacy: .public)")
-        }
-    }
-
-    private func handle(task: BGProcessingTask?) {
-        guard let task else { return }
-        log.info("Handling BG processing task")
-        task.expirationHandler = {
-            // No-op: URLSession background downloads continue independently of the BG task lifecycle.
-        }
-        scheduleNextBackgroundTask()
-        task.setTaskCompleted(success: true)
+    func restoreSession() {
+        _ = session
     }
 
     func setBackgroundEventsCompletionHandler(_ handler: @escaping () -> Void, identifier: String) {
-        guard identifier == Self.sessionIdentifier else { return }
-        backgroundCompletionHandler = handler
+        guard identifier == Self.sessionIdentifier else {
+            handler()
+            return
+        }
+        backgroundCompletionHandlers.append(handler)
+        restoreSession()
+    }
+
+    func download(
+        _ request: URLRequest,
+        to destination: URL,
+        progress: @escaping @MainActor (Int, Int) -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        let task = session.downloadTask(with: request)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                transfers[task.taskIdentifier] = Transfer(
+                    destination: destination,
+                    continuation: continuation,
+                    progress: progress
+                )
+                log.info("Starting background transfer \(task.taskIdentifier, privacy: .public)")
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+
+        // A successful delegate completion can race with cancellation before this task resumes.
+        if Task.isCancelled {
+            try? FileManager.default.removeItem(at: destination)
+            throw CancellationError()
+        }
+    }
+
+    private func moveDownload(_ location: URL, from task: URLSessionDownloadTask, to destination: URL) throws {
+        guard let response = task.response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        guard response.statusCode == 200 else {
+            log.error("Background transfer \(task.taskIdentifier, privacy: .public) received HTTP \(response.statusCode, privacy: .public) from \(response.url?.host ?? "unknown host", privacy: .public)")
+            throw URLError(.badServerResponse)
+        }
+        if let mimeType = response.mimeType?.lowercased(),
+           mimeType.hasPrefix("text/") || mimeType == "application/json" || mimeType.hasSuffix("+json") {
+            throw URLError(.cannotDecodeContentData)
+        }
+
+        let written = try location.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        let expected = response.expectedContentLength >= 0
+            ? response.expectedContentLength
+            : task.countOfBytesExpectedToReceive
+        guard written > 0, expected < 0 || Int64(written) == expected else {
+            throw URLError(.cannotDecodeContentData)
+        }
+        try FileManager.default.moveItem(at: location, to: destination)
+        log.info("Background transfer \(task.taskIdentifier, privacy: .public) saved \(written, privacy: .public) bytes")
     }
 }
 
-@available(iOS 17.0, *)
 extension BackgroundDownloadCoordinator: URLSessionDownloadDelegate {
-    func urlSession(
+    // The session delivers its delegate callbacks in order on OperationQueue.main.
+    nonisolated func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else { return }
+        MainActor.assumeIsolated {
+            transfers[downloadTask.taskIdentifier]?.progress(
+                Int(clamping: totalBytesWritten),
+                Int(clamping: max(0, totalBytesExpectedToWrite))
+            )
+        }
+    }
+
+    nonisolated func urlSession(
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        log.info("Download finished to temp \(location.path, privacy: .public)")
-        // TODO: hand off to DownloadManager for final placement + SwiftData insertion.
+        MainActor.assumeIsolated {
+            let id = downloadTask.taskIdentifier
+            // A transfer restored after process termination has no in-memory destination.
+            guard let destination = transfers[id]?.destination else { return }
+            // URLSession removes its temporary file as soon as this callback returns.
+            transfers[id]?.fileResult = Result {
+                try moveDownload(location, from: downloadTask, to: destination)
+            }
+        }
     }
 
-    func urlSession(
+    nonisolated func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        if let error {
-            log.error("Download error: \(String(describing: error), privacy: .public)")
+        MainActor.assumeIsolated {
+            guard let transfer = transfers.removeValue(forKey: task.taskIdentifier) else { return }
+            if let error {
+                if case .success? = transfer.fileResult {
+                    try? FileManager.default.removeItem(at: transfer.destination)
+                }
+                transfer.continuation.resume(throwing: error)
+                return
+            }
+            transfer.continuation.resume(with: transfer.fileResult ?? .failure(URLError(.cannotCreateFile)))
         }
     }
 
-    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        DispatchQueue.main.async { [weak self] in
-            self?.backgroundCompletionHandler?()
-            self?.backgroundCompletionHandler = nil
+    nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        DispatchQueue.main.async {
+            let handlers = self.backgroundCompletionHandlers
+            self.backgroundCompletionHandlers.removeAll()
+            for handler in handlers {
+                handler()
+            }
         }
     }
 }

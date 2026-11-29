@@ -97,6 +97,7 @@ struct FetchScreen: View {
                 }
             }
             .navigationTitle("Link")
+            .toolbarTitleDisplayMode(.inlineLarge)
             .navigationDestination(isPresented: probeNavBinding) {
                 FetchProbeView(model: model)
             }
@@ -109,6 +110,7 @@ struct FetchScreen: View {
         if case .completed(let fileURL) = model.rowState(for: entry) {
             player.loadLocalFile(
                 at: fileURL,
+                originalURL: entry.url,
                 title: entry.title ?? entry.url,
                 source: entry.extractor,
                 thumbnailURL: entry.thumbnailURL.flatMap(URL.init(string:))
@@ -158,6 +160,9 @@ struct FetchQueueRow: View {
         HStack(spacing: 12) {
             thumbnail
                 .frame(width: 56, height: 56)
+                .overlay(alignment: .bottom) {
+                    ThumbnailWatchProgress(id: PlayerStateManager.thumbnailProgressID(forLink: entry.url))
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             VStack(alignment: .leading, spacing: 3) {
                 Text(entry.title ?? entry.url)

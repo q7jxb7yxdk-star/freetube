@@ -22,7 +22,6 @@ File → Add Package Dependencies… and add each of these (latest stable):
 | YouTubeKit | `https://github.com/b5i/YouTubeKit` | `Core/Networking/YouTubeKitClient.swift` |
 | YoutubeDL-iOS | `https://github.com/kewlbear/YoutubeDL-iOS` | `Core/Download/DownloadManager.swift` |
 | Kingfisher | `https://github.com/onevcat/Kingfisher` | `UI/Components/VideoCard.swift`, `VideoRow.swift`, etc. (currently using `AsyncImage`) |
-| KeychainAccess | `https://github.com/kishikawakatsumi/KeychainAccess` | `Core/Auth/KeychainHelper.swift` (currently using `Security` framework directly) |
 
 Then search the project for `// TODO(YouTubeKit):` and `// TODO(YoutubeDL-iOS):` and fill in the bodies.
 

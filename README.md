@@ -106,7 +106,7 @@ If you do not agree with these terms, do not install or use this software.
 
 ## Requirements
 
-- Xcode 15 or later
+- Xcode 27 or later
 - iOS 17.0 or later (real device recommended — Python / yt-dlp work, but Simulator can be flaky for ffmpeg-heavy paths)
 - A Google account (or family-managed account); login is performed inside the app via a WebView
 
@@ -116,10 +116,35 @@ If you do not agree with these terms, do not install or use this software.
 
 ```bash
 git clone <this repo>
+cd freetube
+bash FreeTube/Scripts/prepare-python.sh
 open FreeTube/FreeTube.xcodeproj
 ```
 
+The preparation script downloads and verifies the embedded Python and yt-dlp assets.
+
 Open in Xcode, set your signing team on the FreeTube target, then ⌘R.
+
+To update the yt-dlp version shipped with the app, select the **Update Built-in yt-dlp** scheme and choose **Product → Build** (⌘B). The updater checks the official stable release and verifies its SHA-256 before updating `FreeTube/Vendor/yt-dlp.json` and the local archive. The JSON file records the version used by `prepare-python.sh` on a fresh checkout. Switch back to **FreeTube** and choose **Product → Run** (⌘R) to install the new build on your iPhone. An installed app can also fetch updates through **Settings → yt-dlp → Update now**.
+
+To check or update dependencies together, run these commands from the repository root.
+
+```bash
+python3 FreeTube/Scripts/update-dependencies.py --check
+python3 FreeTube/Scripts/update-dependencies.py --apply
+```
+
+`--check` lists the current pins and upstream candidates without modifying files. `--apply` runs the verified PythonKit upgrade when the local version is `v0.5.1`. It then uses Xcode to resolve the allowed Swift package versions in a temporary copy, writes back changed pins, and runs the verified yt-dlp updater. Add `--vlckit-sha <full-commit-sha>` to `--apply` to change the pinned VLCKit commit. Build and install with the **FreeTube** scheme after reviewing the changes.
+
+`--check` uses Git for tag and branch lookups. If GitHub rate-limits the remaining release or commit-history lookups, the check still reports Git results and lists the skipped items with retry guidance.
+
+`--apply` shows the current step. During Swift package resolution, it reports which packages Xcode fetches or checks out, with an elapsed-time message after 30 seconds without progress. It announces when resolution finishes and temporary-file cleanup begins. Long cleanups and yt-dlp checks also show elapsed time. It lists version changes or prints `No dependency version changes.` when everything stays at the same version. If resolution or downloading fails, it prints the command's full output for diagnosis.
+
+The PythonKit upgrade checks the local source before applying the reviewed changes to reach `v1.0`. Future PythonKit upgrades and FFmpeg-iOS-Lame updates require manual review. To run only this PythonKit upgrade, use:
+
+```bash
+python3 FreeTube/Scripts/update-dependencies.py --update-pythonkit
+```
 
 Swift Package dependencies resolve automatically. If you hit "No such module 'FFmpegSupport'" or "No such module 'Kingfisher'" warnings from SourceKit, ignore them — `xcodebuild` still produces `BUILD SUCCEEDED`. Product → Clean Build Folder clears the stale index.
 
@@ -155,7 +180,7 @@ See `CLAUDE.md` § 6 for the exact mapping from YouTubeKit response types to ser
 |---|---|
 | UI | SwiftUI (`@Observable`, iOS 17+) |
 | YouTube API | [`b5i/YouTubeKit`](https://github.com/b5i/YouTubeKit) — cookie-based, no API key |
-| Stream extraction | [`kewlbear/YoutubeDL-iOS`](https://github.com/kewlbear/YoutubeDL-iOS) (yt-dlp via PythonKit) |
+| Stream extraction | [CPython for iOS](https://www.python.org/downloads/ios/) and [yt-dlp](https://github.com/yt-dlp/yt-dlp) via PythonKit |
 | In-process ffmpeg | `FFmpegSupport` |
 | Playback | `AVFoundation` / `AVKit` (`AVQueuePlayer`, `AVPlayerViewController`, `AVPictureInPictureController`) |
 | Mini / expanded player | `LNPopupUI` |
@@ -208,17 +233,17 @@ For most videos, tier 1 wins and you get an offline file. For YouTube's PoT-lock
 
 These are the non-obvious bits. If you're refactoring `Core/`, read them first.
 
-### Python on iOS doesn't tolerate cross-thread access
+### Embedded Python execution
 
-`PythonKit` + CPython require single-thread interpreter access. A plain Swift `actor` rotates between cooperative-pool workers and Python crashes. `PythonRunner` uses a **custom `SerialExecutor`** backed by a `DispatchQueue(.utility)` so GCD reuses the same worker thread, plus strict Task chaining via a `pump()` drain so even `await`-induced reentry can't double-enter yt-dlp.
+`PythonRunner` queues work by priority and executes each Python operation synchronously on a serial utility queue. Each operation holds CPython's GIL on its worker thread. Convert Python objects to Swift values before returning from the operation.
 
 ### ffmpeg's C library is not thread-safe
 
 The `+faststart` post-pass crashes on concurrent calls (`EXC_BAD_ACCESS` in `ff_format_shift_data`). `Hook.m`'s `setjmp`/`longjmp` is also unsafe across concurrent invocations. `FFmpegRunner` is a serial actor that all ffmpeg calls go through.
 
-### yt-dlp's ffmpeg merger hangs on iOS
+### FFmpeg runs in-process on iOS
 
-When yt-dlp's Python side calls `subprocess.Popen.communicate` against ffmpeg, the call never returns — `longjmp` tears through the Python interpreter stack. We pass `--ffmpeg-location /dev/null/no-ffmpeg` so yt-dlp fails fast at probe time instead of hanging, then mux ourselves with direct `FFmpegSupport.ffmpeg(...)` calls.
+The embedded interpreter cannot launch FFmpeg as a subprocess. FreeTube disables yt-dlp's FFmpeg probe and merges separate audio and video files through `FFmpegSupport.ffmpeg(...)`.
 
 ### YouTube's PoT and n-cipher
 

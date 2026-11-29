@@ -17,33 +17,68 @@ import SwiftData
 @available(iOS 17.0, *)
 @ModelActor
 actor PersistenceWriter {
-    static let shared = PersistenceWriter(modelContainer: PersistenceController.sharedContainer)
+    @MainActor private static let sharedTask: Task<PersistenceWriter, Never> = {
+        let container = PersistenceController.sharedContainer
+        return Task.detached {
+            PersistenceWriter(modelContainer: container)
+        }
+    }()
+
+    @MainActor static var shared: PersistenceWriter {
+        get async { await sharedTask.value }
+    }
 
     // MARK: - WatchHistoryEntry
 
-    /// Bump `watchedAt` on a play, or insert a new row. One indexed-column fetch + one write.
+    func watchResumePosition(for videoID: String) throws -> TimeInterval? {
+        var descriptor = FetchDescriptor<WatchHistoryEntry>(predicate: #Predicate { $0.videoID == videoID })
+        descriptor.fetchLimit = 1
+        guard let entry = try modelContext.fetch(descriptor).first,
+              entry.duration.isFinite, entry.lastPosition.isFinite,
+              entry.lastPosition > 0, entry.lastPosition < entry.duration else { return nil }
+        return entry.lastPosition
+    }
+
+    func loadWatchProgress() throws -> [String: Double] {
+        let descriptor = FetchDescriptor<WatchHistoryEntry>(predicate: #Predicate { $0.duration > 0 })
+        var progress: [String: Double] = [:]
+        for entry in try modelContext.fetch(descriptor) {
+            guard entry.duration.isFinite, entry.lastPosition.isFinite, entry.lastPosition >= 0 else { continue }
+            progress[entry.videoID] = min(entry.lastPosition / entry.duration, 1)
+        }
+        return progress
+    }
+
     func upsertWatchHistory(
         videoID: String,
         title: String,
         channelName: String,
-        thumbnailURL: URL?
-    ) {
+        thumbnailURL: URL?,
+        progress: (position: TimeInterval, duration: TimeInterval)? = nil
+    ) throws {
         let target = videoID
         let descriptor = FetchDescriptor<WatchHistoryEntry>(predicate: #Predicate { $0.videoID == target })
-        if let existing = try? modelContext.fetch(descriptor).first {
-            existing.watchedAt = .now
-            existing.title = title
-            existing.channelName = channelName
-            existing.thumbnailURL = thumbnailURL
+        let entry: WatchHistoryEntry
+        if let existing = try modelContext.fetch(descriptor).first {
+            entry = existing
         } else {
-            modelContext.insert(WatchHistoryEntry(
-                videoID: videoID,
-                title: title,
-                channelName: channelName,
-                thumbnailURL: thumbnailURL
-            ))
+            entry = WatchHistoryEntry(videoID: videoID, title: title, channelName: channelName, thumbnailURL: thumbnailURL)
+            modelContext.insert(entry)
         }
-        try? modelContext.save()
+        entry.watchedAt = .now
+        entry.title = title
+        entry.channelName = channelName
+        if let thumbnailURL { entry.thumbnailURL = thumbnailURL }
+        if let progress {
+            entry.lastPosition = progress.position
+            entry.duration = progress.duration
+        }
+        do {
+            try modelContext.save()
+        } catch {
+            modelContext.rollback()
+            throw error
+        }
     }
 
 }

@@ -1,40 +1,20 @@
 import Foundation
 import SwiftUI
 
-/// Lightweight user preferences stored in `UserDefaults` via `@AppStorage`. Use this for primitive flags only;
+/// Lightweight user preferences stored in `UserDefaults`. Use this for primitive flags only;
 /// anything queryable belongs in SwiftData.
 struct UserPreferences {
-    /// Default to 360p on a fresh install — it's the only YouTube format that ships as a single
-    /// combined progressive mp4 (itag 18), so downloads complete fast and skip the Swift-side
-    /// ffmpeg mux step. Users can bump it higher in Settings.
-    @AppStorage("preferredQuality") var preferredQualityRaw: String = VideoQuality.p360.rawValue
-    @AppStorage("alwaysDownloadBeforePlayback") var alwaysDownloadBeforePlayback: Bool = false
-    /// When `true`, downloads (and playback-time fetches, since those use the same path) are
-    /// allowed to run over cellular. Default is `true` — permissive — so a fresh install
-    /// works out of the box on a phone without Wi-Fi. Users who pay per MB can disable this
-    /// and the network gate in `DownloadManager.waitForAllowedNetwork` will throw until
-    /// Wi-Fi comes back. Was previously stored under the `wifiOnlyDownloads` key with the
-    /// opposite meaning (true = blocked on cellular); fresh key here so the default flips
-    /// cleanly for existing installs.
+    /// Allows explicit YouTube downloads when Wi-Fi is unavailable.
     @AppStorage("allowCellularDownloads") var allowCellularDownloads: Bool = true
     @AppStorage("autoplayNext") var autoplayNext: Bool = true
+    @AppStorage("syncYouTubeWatchHistory") var syncYouTubeWatchHistory: Bool = true
     /// When true, `LogFileWriter` opens a new file under `Documents/Logs/` on every app
     /// launch and mirrors the unified-log entries for our subsystem into it. Useful for
     /// capturing diagnostic traces from TestFlight / sideload installs where Console.app
     /// access isn't practical. Defaults off — only a handful of users will ever flip this.
     @AppStorage("logToFile") var logToFile: Bool = false
-    /// When true (default), `PlayerStateManager` kicks off a background download of the
-    /// next queue item right after the current video starts playing — so Next-tap is
-    /// instant. Users who want to save bandwidth (or who tend not to advance through the
-    /// queue) can flip this off in Settings.
-    @AppStorage("prefetchNextInQueue") var prefetchNextInQueue: Bool = true
     @AppStorage("restrictedSearchMode") var restrictedSearchMode: Bool = false
     @AppStorage("appearanceMode") var appearanceModeRaw: String = AppearanceMode.system.rawValue
-    @AppStorage("downloadCacheLimit") var downloadCacheLimitRaw: String = DownloadCacheLimit.unlimited.rawValue
-    /// `--concurrent-fragments` value passed to yt-dlp. Higher values fetch more DASH/HLS chunks
-    /// in parallel within a single download, cutting wall-clock time. Defaults to 4 — a good
-    /// balance for cellular and consumer Wi-Fi. Values above 8 risk YouTube rate-limiting.
-    @AppStorage("concurrentFragments") var concurrentFragments: Int = 4
     /// Persisted playback rate (1.0 = normal speed). Mirrors `AVPlayer.defaultRate`, which is the
     /// value `AVPlayerViewController`'s built-in speed menu writes when the user picks 0.5×/1.5×/2×.
     /// `PlayerStateManager` reads this on init and observes the player's `defaultRate` to write
@@ -58,9 +38,30 @@ struct UserPreferences {
     /// and (c) keeping it in `UserDefaults` matches the rest of this struct's conventions.
     @AppStorage("recentFetchURLs") var recentFetchURLsJSON: String = "[]"
 
-    var preferredQuality: VideoQuality {
-        get { VideoQuality(rawValue: preferredQualityRaw) ?? .auto }
-        nonmutating set { preferredQualityRaw = newValue.rawValue }
+    var downloadQuality: VideoQuality {
+        get {
+            UserDefaults.standard.string(forKey: "downloadQuality").flatMap(VideoQuality.init(rawValue:))
+                ?? videoQuality(forKey: "downloadQuality.wifi", legacyKey: "wifiDownloadQuality", default: .highest)
+        }
+        nonmutating set { UserDefaults.standard.set(newValue.rawValue, forKey: "downloadQuality") }
+    }
+
+    var wifiStreamingQuality: VideoQuality {
+        get { videoQuality(forKey: "streamingQuality.wifi", legacyKey: "wifiDownloadQuality", default: .highest) }
+        nonmutating set { UserDefaults.standard.set(newValue.rawValue, forKey: "streamingQuality.wifi") }
+    }
+
+    var cellularStreamingQuality: VideoQuality {
+        get { videoQuality(forKey: "streamingQuality.cellular", legacyKey: "cellularDownloadQuality", default: .p720) }
+        nonmutating set { UserDefaults.standard.set(newValue.rawValue, forKey: "streamingQuality.cellular") }
+    }
+
+    /// Looks up a saved quality, falling back to the old shared choice.
+    private func videoQuality(forKey key: String, legacyKey: String, default fallback: VideoQuality) -> VideoQuality {
+        let defaults = UserDefaults.standard
+        return defaults.string(forKey: key).flatMap(VideoQuality.init(rawValue:))
+            ?? defaults.string(forKey: legacyKey).flatMap(VideoQuality.init(rawValue:))
+            ?? fallback
     }
 
     var appearanceMode: AppearanceMode {
@@ -69,8 +70,19 @@ struct UserPreferences {
     }
 
     var downloadCacheLimit: DownloadCacheLimit {
-        get { DownloadCacheLimit(rawValue: downloadCacheLimitRaw) ?? .unlimited }
-        nonmutating set { downloadCacheLimitRaw = newValue.rawValue }
+        get {
+            UserDefaults.standard.string(forKey: "downloadCacheLimit")
+                .flatMap(DownloadCacheLimit.init(rawValue:)) ?? .unlimited
+        }
+        nonmutating set { UserDefaults.standard.set(newValue.rawValue, forKey: "downloadCacheLimit") }
+    }
+
+    /// `--concurrent-fragments` value passed to yt-dlp. Higher values fetch more DASH/HLS chunks
+    /// in parallel within a single download, cutting wall-clock time. Defaults to 4 — a good
+    /// balance for cellular and consumer Wi-Fi. Values above 8 risk YouTube rate-limiting.
+    var concurrentFragments: Int {
+        get { UserDefaults.standard.object(forKey: "concurrentFragments") as? Int ?? 4 }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: "concurrentFragments") }
     }
 
     /// `nil` when yt-dlp has never been refreshed by `YtDlpUpdater` (initial install state).

@@ -13,6 +13,7 @@ import Kingfisher
 /// back behind a `playlist.isOwnedByUser` check when authenticated playlists ship.
 @available(iOS 17.0, *)
 struct PlaylistScreen: View {
+    private let showsVideoMoreMenu: Bool
     @State private var model: PlaylistViewModel
     @Environment(PlayerStateManager.self) private var player
     @Environment(\.modelContext) private var modelContext
@@ -27,7 +28,8 @@ struct PlaylistScreen: View {
     /// header stays compact and the video list isn't pushed below the fold.
     @State private var isDetailsExpanded = false
 
-    init(playlistID: String) {
+    init(playlistID: String, showsVideoMoreMenu: Bool = false) {
+        self.showsVideoMoreMenu = showsVideoMoreMenu
         _model = State(wrappedValue: PlaylistViewModel(playlistID: playlistID))
     }
 
@@ -360,12 +362,15 @@ struct PlaylistScreen: View {
     private func videosList(_ videos: [Video]) -> some View {
         LazyVStack(spacing: 0) {
             ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
-                VideoRow(video: video) {
-                    // Make sure the queue reflects the playlist's order before kicking off
-                    // playback, so "next video" actually means the next playlist entry.
-                    player.queue.replace(with: videos)
-                    player.load(video)
-                }
+                VideoRow(
+                    video: video,
+                    onTap: {
+                        // Keep the playback queue in the playlist's order.
+                        player.queue.replace(with: videos)
+                        player.load(video)
+                    },
+                    showsMoreMenu: showsVideoMoreMenu
+                )
                 .padding(.horizontal)
                 .padding(.vertical, 6)
                 .onAppear {
@@ -405,10 +410,9 @@ struct PlaylistScreen: View {
     /// after the previous finished, so the UI made it look like the Download All button was
     /// downloading one track and ignoring the rest.
     private func enqueueAllDownloads(_ videos: [Video]) {
-        let quality = UserPreferences().preferredQuality
         for video in videos {
             Task {
-                _ = try? await DownloadManager.shared.ensureDownloaded(video: video, quality: quality)
+                _ = try? await DownloadManager.shared.ensureDownloaded(video: video)
             }
         }
     }

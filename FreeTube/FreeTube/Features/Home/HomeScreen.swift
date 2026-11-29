@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import UIKit
 
 /// **Search** tab. The bottom bar's primary tab; combines three things in one screen:
 ///   1. A search field (native `.searchable` on iOS/iPadOS, inline capsule on Mac).
@@ -42,17 +43,17 @@ struct HomeScreen: View {
                     }
                 }
 
-                Group {
-                    if isSearchActive {
-                        SearchContent(model: searchModel) {
-                            Task { await runSearch() }
-                        }
-                    } else {
-                        homeFeed
+                if UIDevice.current.userInterfaceIdiom == .pad && !MacIntegration.isRunningOnMac {
+                    GeometryReader { geometry in
+                        let isLandscape = geometry.size.width > geometry.size.height
+                        tabContent(videoColumnCount: isLandscape ? 3 : 2)
                     }
+                } else {
+                    tabContent(videoColumnCount: 1)
                 }
             }
             .navigationTitle("Search")
+            .toolbarTitleDisplayMode(.inlineLarge)
             .modifier(ConditionalSearchable(
                 text: $searchModel.query,
                 enabled: !MacIntegration.isRunningOnMac,
@@ -89,11 +90,22 @@ struct HomeScreen: View {
         }
     }
 
+    @ViewBuilder
+    private func tabContent(videoColumnCount: Int) -> some View {
+        if isSearchActive {
+            SearchContent(model: searchModel, videoColumnCount: videoColumnCount) {
+                Task { await runSearch() }
+            }
+        } else {
+            homeFeed(videoColumnCount: videoColumnCount)
+        }
+    }
+
     /// The idle (non-searching) view: last 10 search queries on top, then the home video
     /// feed. Single `List` with `.plain` style so the recents section and the feed share
     /// row recycling and scroll smoothly together.
     @ViewBuilder
-    private var homeFeed: some View {
+    private func homeFeed(videoColumnCount: Int) -> some View {
         List {
             if !history.isEmpty {
                 recentSearchesSection
@@ -118,17 +130,22 @@ struct HomeScreen: View {
                         .listRowBackground(Color.clear)
                 }
 
-                ForEach(section.videos) { video in
-                    VideoCard(video: video, onTap: { player.load(video) }, showsMoreMenu: true)
+                if videoColumnCount > 1 {
+                    SearchVideoGridRows(videos: section.videos, columnCount: videoColumnCount) { video in
+                        loadMoreIfNeeded(for: video, in: section)
+                    }
+                } else {
+                    ForEach(section.videos) { video in
+                        VideoCard(
+                            video: video,
+                            onTap: { player.load(video, resumeFromLocalHistory: true) },
+                            showsMoreMenu: true
+                        )
                         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 12, trailing: 0))
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
-                        .onAppear {
-                            guard section.id == model.sections.last?.id else { return }
-                            guard section.videos.suffix(5).contains(where: { $0.id == video.id }) else { return }
-                            guard model.continuationToken != nil, !model.isLoading else { return }
-                            Task { await model.loadMore() }
-                        }
+                        .onAppear { loadMoreIfNeeded(for: video, in: section) }
+                    }
                 }
             }
 
@@ -140,6 +157,14 @@ struct HomeScreen: View {
             }
         }
         .listStyle(.plain)
+    }
+
+    private func loadMoreIfNeeded(for video: Video, in section: HomeFeedSection) {
+        guard section.id == model.sections.last?.id,
+              section.videos.suffix(5).contains(where: { $0.id == video.id }),
+              model.continuationToken != nil,
+              !model.isLoading else { return }
+        Task { await model.loadMore() }
     }
 
     /// "Recent searches" pinned above the home feed. Caps at the 10 most-recent entries

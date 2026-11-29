@@ -47,6 +47,7 @@ struct VideoDetailScreen: View {
                     .resizable()
                     .scaledToFill()
                     .aspectRatio(16/9, contentMode: .fit)
+                    .overlay(alignment: .bottom) { ThumbnailWatchProgress(video: model.info?.video) }
                 Image(systemName: "play.circle.fill")
                     .font(.system(size: 56))
                     .foregroundStyle(.white.opacity(0.9))

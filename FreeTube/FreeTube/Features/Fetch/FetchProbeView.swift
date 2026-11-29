@@ -165,6 +165,11 @@ struct FetchProbeView: View {
                     .frame(maxWidth: .infinity)
                     .frame(height: 180)
                     .clipped()
+                    .overlay(alignment: .bottom) {
+                        if !media.isLive, let url = model.activeProbeURL {
+                            ThumbnailWatchProgress(id: PlayerStateManager.thumbnailProgressID(forLink: url))
+                        }
+                    }
                     .cornerRadius(8)
             }
             Text(media.title)
