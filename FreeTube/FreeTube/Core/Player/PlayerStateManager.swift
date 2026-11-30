@@ -109,7 +109,6 @@ final class PlayerStateManager {
     private(set) var isPlaying: Bool = false
     private(set) var elapsed: TimeInterval = 0
     private(set) var duration: TimeInterval = 0
-    private(set) var bufferingPercent: Int?
     private(set) var playbackSpeed: Float
     private(set) var isHoldingPlaybackBoost = false
     private(set) var playbackResolution: Int?
@@ -1363,7 +1362,6 @@ final class PlayerStateManager {
         isExternalPlaybackActive = false
         currentVLCSource = source
         vlcPlayback = playback
-        bufferingPercent = source.url.isFileURL ? nil : playback.bufferingPercent
         resetPlaybackDiagnostics()
         syncVLCTracks(playback)
         clearNativeTracks()
@@ -1391,7 +1389,6 @@ final class PlayerStateManager {
         cancelPendingSeek()
         isHoldingPlaybackBoost = false
         vlcPlayback = nil
-        bufferingPercent = nil
         vlcTracks = [:]
         playback.onEvent = nil
         playback.stop()
@@ -1412,10 +1409,6 @@ final class PlayerStateManager {
                 logPlaybackDiagnostic(file: file, engine: "VLCKit", kind: kind, codecs: codecs,
                                       size: playback.videoSize, itag: itag, accessItag: nil,
                                       manifest: currentVLCSource?.manifest)
-            }
-        case .bufferingChanged:
-            if currentVLCSource?.url.isFileURL == false {
-                bufferingPercent = playback.bufferingPercent
             }
         case .tracksChanged:
             syncVLCTracks(playback)

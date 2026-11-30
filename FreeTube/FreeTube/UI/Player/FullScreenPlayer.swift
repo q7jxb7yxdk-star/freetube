@@ -380,17 +380,12 @@ struct FullScreenPlayer: View {
 
                     HStack {
                         Text(verbatim: positionText)
-                            .accessibilityHidden(true)
                         Spacer()
-                        if let percent = player.bufferingPercent {
-                            Text("Buffering \((Double(percent) / 100).formatted(.percent))")
-                            Spacer()
-                        }
                         Text(verbatim: durationText)
-                            .accessibilityHidden(true)
                     }
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 }
                 .padding(.horizontal, 16)
                 .onDisappear {

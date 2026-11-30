@@ -6,7 +6,6 @@ import VLCKit
 final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
     enum Event {
         case update
-        case bufferingChanged
         case tracksChanged
         case ended
         case failed
@@ -35,7 +34,6 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
     var onEvent: ((Event) -> Void)?
     private(set) var elapsed: TimeInterval = 0
     private(set) var duration: TimeInterval = 0
-    private(set) var bufferingPercent: Int?
     private(set) var isPlaying = false
     private(set) var videoSize = CGSize.zero
     private(set) var startupFailureReason: String?
@@ -413,10 +411,6 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.state != .stopped, progress.isFinite else { return }
             self.bufferingFinished = progress >= 1
-            let percent = Int(min(1, max(0, Double(progress))) * 100)
-            guard self.bufferingPercent != percent else { return }
-            self.bufferingPercent = percent
-            self.onEvent?(.bufferingChanged)
         }
     }
 
