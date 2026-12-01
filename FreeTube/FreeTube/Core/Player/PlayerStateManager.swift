@@ -105,14 +105,15 @@ final class PlayerStateManager {
     private(set) var isPlayingDownloadedMusic = false
     private(set) var musicBitrate: MusicAudioBitrate?
     private(set) var musicArtistThumbnailURL: URL?
-    private var musicQueue: [MusicSearchTrack] = []
-    private var musicQueueIndex = 0
+    private var musicQueue = MusicQueue()
     var currentMusicTrack: MusicSearchTrack? {
-        guard isMusicPlayback, musicQueue.indices.contains(musicQueueIndex) else { return nil }
-        return musicQueue[musicQueueIndex]
+        isMusicPlayback ? musicQueue.current : nil
     }
-    var hasPreviousMusicTrack: Bool { isMusicPlayback && musicQueueIndex > 0 }
-    var hasNextMusicTrack: Bool { isMusicPlayback && musicQueueIndex + 1 < musicQueue.count }
+    var hasPreviousMusicTrack: Bool { isMusicPlayback && musicQueue.previousIndex != nil }
+    var hasNextMusicTrack: Bool { isMusicPlayback && musicQueue.nextIndex != nil }
+    var canShuffleMusic: Bool { isMusicPlayback && musicQueue.count > 1 }
+    var isMusicShuffleOn: Bool { musicQueue.isShuffled }
+    var isMusicRepeatOn: Bool { musicQueue.repeats }
     /// Cached artwork for the current video. Used both to populate `MPNowPlayingInfoCenter`
     /// (lock-screen + Control Center) and (in the future) any in-app UI that wants a UIImage rather
     /// than the SwiftUI `Image`. Refreshed when the current video changes.
@@ -504,14 +505,22 @@ final class PlayerStateManager {
     /// Takes a snapshot so editing a saved playlist cannot change the active playback order.
     func playMusicPlaylist(_ tracks: [MusicSearchTrack], startingAt index: Int = 0) {
         guard tracks.indices.contains(index) else { return }
-        musicQueue = tracks
+        musicQueue.replace(with: tracks, startingAt: index)
         playMusicQueueTrack(at: index, expandPlayer: true)
     }
 
+    func toggleMusicShuffle() {
+        guard canShuffleMusic else { return }
+        musicQueue.toggleShuffle()
+    }
+
+    func toggleMusicRepeat() {
+        guard isMusicPlayback else { return }
+        musicQueue.repeats.toggle()
+    }
+
     private func playMusicQueueTrack(at index: Int, expandPlayer: Bool) {
-        guard musicQueue.indices.contains(index) else { return }
-        musicQueueIndex = index
-        let track = musicQueue[index]
+        guard let track = musicQueue.select(at: index) else { return }
         let video = Video(
             id: track.id, title: track.title, channelID: "", channelName: track.artist,
             channelThumbnailURL: nil, thumbnailURL: track.thumbnailURL, duration: track.duration,
@@ -1007,7 +1016,7 @@ final class PlayerStateManager {
 
     func playNext() {
         if isMusicPlayback {
-            playMusicQueueTrack(at: musicQueueIndex + 1, expandPlayer: false)
+            if let index = musicQueue.nextIndex { playMusicQueueTrack(at: index, expandPlayer: false) }
             return
         }
         log.info("playNext() — queue size=\(self.queue.items.count, privacy: .public) currentIndex=\(self.queue.currentIndex, privacy: .public)")
@@ -1044,7 +1053,7 @@ final class PlayerStateManager {
 
     func playPrevious() {
         if isMusicPlayback {
-            playMusicQueueTrack(at: musicQueueIndex - 1, expandPlayer: false)
+            if let index = musicQueue.previousIndex { playMusicQueueTrack(at: index, expandPlayer: false) }
             return
         }
         log.info("playPrevious() — queue size=\(self.queue.items.count, privacy: .public) currentIndex=\(self.queue.currentIndex, privacy: .public)")
@@ -2627,6 +2636,7 @@ final class PlayerStateManager {
                         return
                     }
                     self.player.seek(to: .zero)
+                    if self.musicQueue.repeatsOneTrack { self.play() }
                 }
                 self.updateNowPlaying()
                 if self.preferences.autoplayNext, !self.isFromURLFile, !self.isMusicPlayback { self.playNext() }
@@ -2766,5 +2776,59 @@ final class PlayerStateManager {
                 self.updateNowPlaying()
             }
         }
+    }
+}
+
+private nonisolated struct MusicQueue {
+    private var tracks: [MusicSearchTrack] = []
+    // Source indices distinguish multiple occurrences of the same song.
+    private var order: [Int] = []
+    private var position = 0
+    private(set) var isShuffled = false
+    var repeats = false
+
+    var count: Int { order.count }
+    var current: MusicSearchTrack? { order.indices.contains(position) ? tracks[order[position]] : nil }
+    var repeatsOneTrack: Bool { repeats && count == 1 }
+
+    var nextIndex: Int? {
+        if position + 1 < count { return position + 1 }
+        return repeats && count > 1 ? 0 : nil
+    }
+
+    var previousIndex: Int? {
+        if position > 0 { return position - 1 }
+        return repeats && count > 1 ? count - 1 : nil
+    }
+
+    mutating func replace(with tracks: [MusicSearchTrack], startingAt index: Int) {
+        self.tracks = tracks
+        order = Array(tracks.indices)
+        position = index
+        if isShuffled { reorderUpcomingTracks() }
+    }
+
+    mutating func removeAll() {
+        tracks.removeAll()
+        order.removeAll()
+        position = 0
+    }
+
+    mutating func select(at index: Int) -> MusicSearchTrack? {
+        guard order.indices.contains(index) else { return nil }
+        position = index
+        return tracks[order[index]]
+    }
+
+    mutating func toggleShuffle() {
+        isShuffled.toggle()
+        reorderUpcomingTracks()
+    }
+
+    private mutating func reorderUpcomingTracks() {
+        guard position + 1 < count else { return }
+        let upcoming = (position + 1)..<count
+        let reordered = isShuffled ? order[upcoming].shuffled() : order[upcoming].sorted()
+        order.replaceSubrange(upcoming, with: reordered)
     }
 }

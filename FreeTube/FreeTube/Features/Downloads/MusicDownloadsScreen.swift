@@ -8,6 +8,13 @@ struct MusicDownloadsScreen: View {
     @State private var pendingRemoval: MusicDownloadStore.Entry?
     @State private var errorState: ErrorState?
 
+    private var downloadedSongs: [MusicDownloadStore.Entry] {
+        music.savedSongs.values.sorted { first, second in
+            if first.downloadedAt == second.downloadedAt { return first.id < second.id }
+            return first.downloadedAt > second.downloadedAt
+        }
+    }
+
     var body: some View {
         List {
             if !music.activeSongs.isEmpty {
@@ -32,13 +39,9 @@ struct MusicDownloadsScreen: View {
                 )
             } else if !music.savedSongs.isEmpty {
                 Section("Downloaded songs") {
-                    ForEach(music.savedSongs.values.sorted { $0.downloadedAt > $1.downloadedAt }) { entry in
+                    ForEach(downloadedSongs) { entry in
                         Button {
-                            guard music.localFile(for: entry.id) != nil else {
-                                errorState = ErrorState(message: String(localized: "This song is no longer downloaded."))
-                                return
-                            }
-                            player.loadMusic(entry.track)
+                            playDownloadedSong(id: entry.id)
                         } label: {
                             HStack(spacing: 12) {
                                 DownloadedSongArtwork(fileURL: entry.artworkFileURL)
@@ -88,6 +91,18 @@ struct MusicDownloadsScreen: View {
             Text("Remove the offline copy of “\(entry.track.title)”?")
         }
         .errorToast($errorState)
+    }
+
+    private func playDownloadedSong(id: String) {
+        let entries = downloadedSongs
+        guard let index = entries.firstIndex(where: { $0.id == id }), music.localFile(for: id) != nil else {
+            errorState = ErrorState(message: String(localized: "This song is no longer downloaded."))
+            return
+        }
+        // Start with the tapped song and wrap the list so every other download can be shuffled.
+        let remaining = entries.dropFirst(index + 1) + entries.prefix(index)
+        let tracks = remaining.compactMap { entry in music.localFile(for: entry.id) == nil ? nil : entry.track }
+        player.playMusicPlaylist([entries[index].track] + tracks)
     }
 
     @ViewBuilder

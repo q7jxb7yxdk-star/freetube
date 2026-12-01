@@ -416,6 +416,11 @@ struct FullScreenPlayer: View {
             transportRow(showsPanelToggle: showsPanel)
                 .padding(.vertical, 10)
 
+            if player.isMusicPlayback {
+                musicPlaybackControls(isLandscape: !showsPanel)
+                    .padding(.bottom, 4)
+            }
+
             if showsPanel { Divider() }
         }
     }
@@ -1145,6 +1150,40 @@ struct FullScreenPlayer: View {
     }
 
     // MARK: - Queue controls (shuffle + repeat)
+
+    private func musicPlaybackControls(isLandscape: Bool) -> some View {
+        HStack(spacing: 16) {
+            musicPlaybackButton("Shuffle", symbol: "shuffle", isActive: player.isMusicShuffleOn) {
+                player.toggleMusicShuffle()
+                if isLandscape { landscapeControlsActivityID = UUID() }
+            }
+            .disabled(!player.canShuffleMusic)
+
+            musicPlaybackButton("Repeat", symbol: "repeat", isActive: player.isMusicRepeatOn) {
+                player.toggleMusicRepeat()
+                if isLandscape { landscapeControlsActivityID = UUID() }
+            }
+        }
+    }
+
+    private func musicPlaybackButton(
+        _ title: LocalizedStringKey, symbol: String, isActive: Bool, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isActive ? Color.white : Color.gray)
+                .frame(width: 40, height: 28)
+                .background {
+                    if isActive { Capsule().fill(.ultraThinMaterial) }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(isActive ? Text("On") : Text("Off"))
+    }
 
     /// Shuffle pill — active = capsule highlight behind the glyph, same icon color. Tap toggles
     /// `QueueManager.isShuffleOn` which rebuilds the play order on the queue manager itself.
