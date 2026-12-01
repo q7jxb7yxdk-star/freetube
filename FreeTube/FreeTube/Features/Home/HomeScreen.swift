@@ -2,33 +2,37 @@ import SwiftUI
 import SwiftData
 import UIKit
 
-/// **Search** tab. The bottom bar's primary tab; combines three things in one screen:
-///   1. A search field (native `.searchable` on iOS/iPadOS, inline capsule on Mac).
-///   2. A "Recent searches" section showing the last 10 queries with a Clear button.
-///   3. The home video feed below.
-///
-/// **Flip between modes** by inspecting `searchModel.query` and `searchModel.results`:
-///   - Empty query + no results → render the recents + home feed list.
-///   - Non-empty query or any results / suggestions / spinner → render `SearchContent`.
-/// Clearing the search field automatically returns to the recents+feed view.
-///
-/// **Mac runtime** gets a custom inline search field above the content via
-/// `MacInlineSearchField`, because SwiftUI's `.searchable` collapses to a trailing toolbar
-/// button on Designed-for-iPad-on-Mac and real Catalyst, which is awkward at desktop widths.
-/// iOS/iPadOS uses the native `.searchable` modifier as usual.
+/// Hosts the YouTube and Music search modes, their home feeds, and shared search history.
 @available(iOS 17.0, *)
 struct HomeScreen: View {
     @State private var model = HomeViewModel()
     @State private var searchModel = SearchViewModel()
+    @FocusState private var searchFieldFocused: Bool
+    @State private var nativeSearchPresented = false
+    @State private var queryAtFocus: String?
     @Environment(PlayerStateManager.self) private var player
     @Environment(\.modelContext) private var modelContext
 
-    /// Recent search queries — same store the previous Search tab used. Stays here so the
-    /// host can do the upsert in `runSearch` (the field's submit fires on this view).
     @Query(sort: \SearchHistoryEntry.searchedAt, order: .reverse) private var history: [SearchHistoryEntry]
 
+    private var searchPrompt: String {
+        searchModel.mode == .music ? String(localized: "Search YouTube Music") : "Search YouTube"
+    }
+
+    private var isSearchFieldFocused: Bool {
+        if MacIntegration.isRunningOnMac { return searchFieldFocused }
+        if #available(iOS 18.0, *) { return searchFieldFocused }
+        return nativeSearchPresented
+    }
+
+    private var showsRecentSearches: Bool {
+        guard isSearchFieldFocused, let queryAtFocus else { return false }
+        return searchModel.query == queryAtFocus
+            || searchModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var isSearchActive: Bool {
-        !searchModel.query.trimmingCharacters(in: .whitespaces).isEmpty
+        !searchModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || searchModel.results != nil
             || !searchModel.suggestions.isEmpty
             || searchModel.isLoading
@@ -46,7 +50,7 @@ struct HomeScreen: View {
                 .padding(.vertical, 6)
 
                 if MacIntegration.isRunningOnMac {
-                    MacInlineSearchField(query: $searchModel.query) {
+                    MacInlineSearchField(query: $searchModel.query, isFocused: $searchFieldFocused, prompt: searchPrompt) {
                         Task { await runSearch() }
                     }
                 }
@@ -64,17 +68,23 @@ struct HomeScreen: View {
             .toolbarTitleDisplayMode(.inlineLarge)
             .modifier(ConditionalSearchable(
                 text: $searchModel.query,
+                isPresented: $nativeSearchPresented,
+                isFocused: $searchFieldFocused,
                 enabled: !MacIntegration.isRunningOnMac,
-                prompt: searchModel.mode == .music ? String(localized: "Search YouTube Music") : "Search YouTube"
+                prompt: searchPrompt
             ))
             .onSubmit(of: .search) {
                 Task { await runSearch() }
             }
-            // When the user clears the search field (binding flips to empty), drop the
-            // previous results + suggestions so the home feed re-renders cleanly.
-            .onChange(of: searchModel.query) { _, newValue in
-                if newValue.trimmingCharacters(in: .whitespaces).isEmpty {
+            .onChange(of: isSearchFieldFocused) { _, focused in
+                queryAtFocus = focused ? searchModel.query : nil
+            }
+            .onChange(of: searchModel.query) { oldValue, newValue in
+                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     searchModel.clearResults()
+                    if isSearchFieldFocused { queryAtFocus = newValue }
+                } else if isSearchFieldFocused && queryAtFocus == nil {
+                    queryAtFocus = oldValue
                 }
             }
             .refreshable {
@@ -100,8 +110,14 @@ struct HomeScreen: View {
 
     @ViewBuilder
     private func tabContent(videoColumnCount: Int) -> some View {
-        if isSearchActive || searchModel.mode == .music {
-            SearchContent(model: searchModel, videoColumnCount: videoColumnCount) {
+        if showsRecentSearches && !history.isEmpty {
+            recentSearches
+        } else if isSearchActive || searchModel.mode == .music {
+            SearchContent(
+                model: searchModel,
+                videoColumnCount: videoColumnCount,
+                showsSuggestions: isSearchFieldFocused && queryAtFocus != nil && !showsRecentSearches
+            ) {
                 Task { await runSearch() }
             }
         } else {
@@ -109,16 +125,9 @@ struct HomeScreen: View {
         }
     }
 
-    /// The idle (non-searching) view: last 10 search queries on top, then the home video
-    /// feed. Single `List` with `.plain` style so the recents section and the feed share
-    /// row recycling and scroll smoothly together.
     @ViewBuilder
     private func homeFeed(videoColumnCount: Int) -> some View {
         List {
-            if !history.isEmpty {
-                recentSearchesSection
-            }
-
             if model.sections.isEmpty && !model.isLoading {
                 EmptyStateView(
                     systemImage: "play.rectangle.on.rectangle",
@@ -175,68 +184,71 @@ struct HomeScreen: View {
         Task { await model.loadMore() }
     }
 
-    /// "Recent searches" pinned above the home feed. Caps at the 10 most-recent entries
-    /// so the section doesn't push the feed below the fold on a long-tail history.
-    /// Per-row swipe-to-delete and a section-level Clear button cover the two grooming
-    /// cases. Tapping a row populates the search field and re-runs the search.
-    @ViewBuilder
-    private var recentSearchesSection: some View {
-        let recent = Array(history.prefix(10))
-        Section {
-            ForEach(recent) { entry in
-                Button {
-                    searchModel.query = entry.query
-                    Task { await runSearch() }
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .foregroundStyle(.secondary)
-                        Text(entry.query)
-                            .foregroundStyle(.primary)
-                        Spacer()
+    private var recentSearches: some View {
+        List {
+            Section {
+                ForEach(history) { entry in
+                    HStack {
+                        Button {
+                            searchModel.query = entry.query
+                            Task { await runSearch() }
+                        } label: {
+                            Label(entry.query, systemImage: "clock.arrow.circlepath")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(role: .destructive) {
+                            editSearchHistory { modelContext.delete(entry) }
+                        } label: {
+                            Image(systemName: "xmark.circle")
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(Text("Delete search: \(entry.query)"))
                     }
                 }
-                .buttonStyle(.plain)
-                .listRowSeparator(.hidden)
-                .swipeActions(edge: .trailing) {
-                    Button(role: .destructive) {
-                        modelContext.delete(entry)
-                        try? modelContext.save()
-                    } label: {
-                        Label("Delete", systemImage: "trash")
+            } header: {
+                HStack {
+                    Text("Recent searches")
+                    Spacer()
+                    Button("Clear all", role: .destructive) {
+                        editSearchHistory {
+                            for entry in history { modelContext.delete(entry) }
+                        }
                     }
+                    .buttonStyle(.borderless)
                 }
-            }
-        } header: {
-            HStack {
-                Text("Recent searches")
-                Spacer()
-                Button("Clear", role: .destructive) {
-                    for entry in history { modelContext.delete(entry) }
-                    try? modelContext.save()
-                }
-                .font(.caption)
-                .buttonStyle(.plain)
                 .textCase(nil)
             }
         }
+        .listStyle(.plain)
     }
 
-    /// Persists the trimmed query to history (upsert by query string) then fires
-    /// `searchModel.submit()`. Same logic the dedicated Search tab used to run.
+    private func editSearchHistory(_ edit: () -> Void) {
+        let hadPendingChanges = modelContext.hasChanges
+        edit()
+        do {
+            try modelContext.save()
+        } catch {
+            if !hadPendingChanges { modelContext.rollback() }
+            model.errorState = ErrorState(from: error)
+        }
+    }
+
     private func runSearch() async {
         let trimmed = searchModel.query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if searchModel.mode == .music {
-            await searchModel.submit()
-            return
+        queryAtFocus = nil
+        searchFieldFocused = false
+        editSearchHistory {
+            if let existing = history.first(where: { $0.query == trimmed }) {
+                existing.searchedAt = .now
+            } else {
+                modelContext.insert(SearchHistoryEntry(query: trimmed))
+            }
         }
-        if let existing = history.first(where: { $0.query == trimmed }) {
-            existing.searchedAt = .now
-        } else {
-            modelContext.insert(SearchHistoryEntry(query: trimmed))
-        }
-        try? modelContext.save()
         await searchModel.submit()
     }
 }

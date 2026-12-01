@@ -1,44 +1,30 @@
 import SwiftUI
-import SwiftData
 
-/// Renders the body of the search experience — results / suggestions / history / empty
-/// state — without owning its own navigation stack or search bar. Hosted by `HomeScreen`,
-/// which provides the `.searchable` text input and the `onRunSearch` callback so the
-/// history upsert + submit stay in one place at the host level.
-///
-/// **Why decoupled from the search field:** the host (Home) needs to decide what to show
-/// based on whether a search is active — when the user clears the field, we want the home
-/// feed back, not a stale "Search" screen. Owning the `.searchable` at the host level
-/// makes that flip simple.
+/// Displays search suggestions and results inside the HomeScreen search experience.
 @available(iOS 17.0, *)
 struct SearchContent: View {
     @Bindable var model: SearchViewModel
     let videoColumnCount: Int
+    let showsSuggestions: Bool
     let onRunSearch: () -> Void
     @Environment(PlayerStateManager.self) private var player
-    @Environment(\.modelContext) private var modelContext
     @State private var playlistTrack: MusicSearchTrack?
-
-    /// Recently entered search queries, newest first. Tapping one re-runs the search.
-    @Query(sort: \SearchHistoryEntry.searchedAt, order: .reverse) private var history: [SearchHistoryEntry]
 
     var body: some View {
         Group {
             if model.mode == .music {
                 musicContent
-            } else if let results = model.results {
-                resultsList(results)
-            } else if !model.suggestions.isEmpty {
+            } else if showsSuggestions && !model.suggestions.isEmpty {
                 ScrollView {
                     SearchSuggestionList(suggestions: model.suggestions) { suggestion in
                         model.query = suggestion.text
                         onRunSearch()
                     }
                 }
+            } else if let results = model.results {
+                resultsList(results)
             } else if model.isLoading {
                 LoadingView()
-            } else if !history.isEmpty {
-                historyList
             } else {
                 EmptyStateView(
                     systemImage: "magnifyingglass",
@@ -122,42 +108,6 @@ struct SearchContent: View {
             .buttonStyle(.borderless)
             .accessibilityLabel(Text("More Actions"))
         }
-    }
-
-    @ViewBuilder
-    private var historyList: some View {
-        List {
-            Section("Recent searches") {
-                ForEach(history) { entry in
-                    Button {
-                        model.query = entry.query
-                        onRunSearch()
-                    } label: {
-                        HStack {
-                            Image(systemName: "clock.arrow.circlepath")
-                                .foregroundStyle(.secondary)
-                            Text(entry.query)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                        }
-                    }
-                }
-                .onDelete { offsets in
-                    for index in offsets {
-                        modelContext.delete(history[index])
-                    }
-                    try? modelContext.save()
-                }
-
-                if !history.isEmpty {
-                    Button("Clear all", role: .destructive) {
-                        for entry in history { modelContext.delete(entry) }
-                        try? modelContext.save()
-                    }
-                }
-            }
-        }
-        .listStyle(.plain)
     }
 
     @ViewBuilder
@@ -263,19 +213,23 @@ struct SearchVideoGridRows: View {
 @available(iOS 17.0, *)
 struct MacInlineSearchField: View {
     @Binding var query: String
+    let isFocused: FocusState<Bool>.Binding
+    let prompt: String
     let onSubmit: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
-            TextField("Search", text: $query)
+            TextField(prompt, text: $query)
+                .focused(isFocused)
                 .textFieldStyle(.plain)
                 .submitLabel(.search)
                 .onSubmit(onSubmit)
             if !query.isEmpty {
                 Button {
                     query = ""
+                    isFocused.wrappedValue = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -292,25 +246,34 @@ struct MacInlineSearchField: View {
     }
 }
 
-/// Applies `.searchable` only when `enabled`. We can't put `.searchable` behind a plain
-/// `if` because it returns an opaque `some View` whose type differs between branches,
-/// which breaks SwiftUI identity. A `ViewModifier` keeps the outer type stable across the
-/// runtime toggle (Mac → inline field, iOS → native searchable).
+/// Keeps the native search field on iOS and iPadOS.
 @available(iOS 17.0, *)
 struct ConditionalSearchable: ViewModifier {
     @Binding var text: String
+    @Binding var isPresented: Bool
+    let isFocused: FocusState<Bool>.Binding
     let enabled: Bool
-    var prompt: String = "Search"
+    let prompt: String
 
+    @ViewBuilder
     func body(content: Content) -> some View {
         if enabled {
-            content.searchable(
-                text: $text,
-                placement: .navigationBarDrawer(displayMode: .always),
-                prompt: Text(prompt)
-            )
+            if #available(iOS 18.0, *) {
+                searchableContent(content).searchFocused(isFocused)
+            } else {
+                searchableContent(content)
+            }
         } else {
             content
         }
+    }
+
+    private func searchableContent(_ content: Content) -> some View {
+        content.searchable(
+            text: $text,
+            isPresented: $isPresented,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: Text(prompt)
+        )
     }
 }
