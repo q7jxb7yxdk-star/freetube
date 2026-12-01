@@ -32,7 +32,7 @@ struct FullScreenPlayer: View {
     /// Non-nil → present the activity controller; tapped row sets this, sheet dismissal clears it.
     @State private var shareFileURL: URL?
     @State private var downloadError: ErrorState?
-    @State private var vlcSeekPosition: TimeInterval?
+    @State private var seekPositionDraft: TimeInterval?
     @State private var showsLandscapeControls = false
     @State private var isEditingLandscapeSeek = false
     @State private var showsLandscapeMoreActions = false
@@ -53,6 +53,7 @@ struct FullScreenPlayer: View {
     /// presentation. We capture the whole `Video` (not just the id) so the sheet can show its
     /// title at the top of the picker.
     @State private var addToPlaylistVideo: Video?
+    @State private var addToMusicPlaylistTrack: MusicSearchTrack?
 
     /// Hashable wrapper so `.navigationDestination(for:)` can match the channel id and push
     /// `ChannelScreen` onto `channelPath`.
@@ -84,7 +85,7 @@ struct FullScreenPlayer: View {
                         .layoutPriority(2)
                 }
 
-                if let channel = pushedChannel, player.currentVideo != nil {
+                if let channel = pushedChannel, player.currentVideo != nil, !player.isMusicPlayback {
                     // Keep the stack mounted and laid out while landscape playback hides it.
                     // Its view-based navigation links hold the active channel subpage.
                     channelStack(channel)
@@ -131,12 +132,12 @@ struct FullScreenPlayer: View {
             if scenePhase != .active { player.endPlaybackBoost() }
         }
         .onDisappear { player.endPlaybackBoost() }
-        .onChange(of: player.currentVideo?.id, initial: true) {
+        .onChange(of: player.isMusicPlayback ? nil : player.currentVideo?.id, initial: true) {
             details = nil
             isDetailsExpanded = false
             pushedChannel = nil
             channelPath = NavigationPath()
-            if let video = player.currentVideo { prefetchDescriptionIfAvailable(for: video) }
+            if !player.isMusicPlayback, let video = player.currentVideo { prefetchDescriptionIfAvailable(for: video) }
         }
         .task(id: player.fullScreenPresented && player.canLoadYouTubeSubtitles ? player.currentVideo?.id : nil) {
             player.preloadYouTubeSubtitles()
@@ -156,6 +157,9 @@ struct FullScreenPlayer: View {
         // owns its own playlist fetch + "Create new playlist" form — we just hand it the video.
         .sheet(item: $addToPlaylistVideo) { video in
             AddToPlaylistSheet(videoID: video.id, videoTitle: video.title)
+        }
+        .sheet(item: $addToMusicPlaylistTrack) { track in
+            MusicPlaylistPicker(track: track)
         }
         .alert("Download", isPresented: Binding(
             get: { downloadError != nil },
@@ -267,6 +271,16 @@ struct FullScreenPlayer: View {
     private func videoSurface(size: CGSize) -> some View {
         ZStack {
             Color.black
+            if player.isMusicPlayback {
+                if let artwork = player.currentArtwork {
+                    Image(uiImage: artwork)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: size.width, height: size.height)
+                } else {
+                    Image(systemName: "music.note").font(.largeTitle)
+                }
+            }
             if popupDidOpen, player.vlcPlayback != nil || player.stagedVLCPlayback != nil {
                 VLCKitSurface(
                     activeDrawable: player.vlcPlayback?.drawable,
@@ -356,10 +370,11 @@ struct FullScreenPlayer: View {
     private func playbackControls(showsPanel: Bool) -> some View {
         VStack(spacing: 0) {
             let duration = player.duration
-            if player.vlcPlayback != nil, player.loadState == .readyToPlay, duration.isFinite, duration > 0 {
+            if player.vlcPlayback != nil || player.isMusicPlayback,
+               player.loadState == .readyToPlay, duration.isFinite, duration > 0 {
                 let seekPosition = Binding(
-                    get: { min(duration, max(0, vlcSeekPosition ?? player.elapsed)) },
-                    set: { vlcSeekPosition = $0 }
+                    get: { min(duration, max(0, seekPositionDraft ?? player.elapsed)) },
+                    set: { seekPositionDraft = $0 }
                 )
                 let positionText = playbackTimeString(seekPosition.wrappedValue)
                 let durationText = playbackTimeString(duration)
@@ -370,8 +385,8 @@ struct FullScreenPlayer: View {
                             isEditingLandscapeSeek = editing
                             if !editing { landscapeControlsActivityID = UUID() }
                         }
-                        if !editing, let position = vlcSeekPosition {
-                            vlcSeekPosition = nil
+                        if !editing, let position = seekPositionDraft {
+                            seekPositionDraft = nil
                             player.seek(to: position)
                         }
                     }
@@ -389,7 +404,7 @@ struct FullScreenPlayer: View {
                 }
                 .padding(.horizontal, 16)
                 .onDisappear {
-                    vlcSeekPosition = nil
+                    seekPositionDraft = nil
                     if !showsPanel { isEditingLandscapeSeek = false }
                 }
             }
@@ -464,12 +479,14 @@ struct FullScreenPlayer: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 metadata(video)
-                detailsSection(video: video)
-                switch self.panel {
-                case .comments:
-                    CommentsSection(videoID: video.id)
-                case .queue:
-                    queuePanel
+                if !player.isMusicPlayback {
+                    detailsSection(video: video)
+                    switch self.panel {
+                    case .comments:
+                        CommentsSection(videoID: video.id)
+                    case .queue:
+                        queuePanel
+                    }
                 }
             }
             .padding(.vertical)
@@ -547,21 +564,49 @@ struct FullScreenPlayer: View {
             } else {
                 channelRow(video)
             }
+            if player.isMusicPlayback, player.loadState == .readyToPlay {
+                VStack(alignment: .leading, spacing: 4) {
+                    if player.isPlayingDownloadedMusic {
+                        Label("Offline", systemImage: "arrow.down.circle.fill")
+                    }
+                    if let bitrate = player.musicBitrate {
+                        if bitrate.isEstimated {
+                            Text("Bitrate · ≈\(bitrate.kilobitsPerSecond) kbps")
+                        } else {
+                            Text("Bitrate · \(bitrate.kilobitsPerSecond) kbps")
+                        }
+                    } else {
+                        Text("Bitrate unavailable")
+                    }
+                }
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal)
     }
 
     @ViewBuilder
     private func channelRow(_ video: Video) -> some View {
+        let avatarURL = player.isMusicPlayback ? player.musicArtistThumbnailURL : video.channelThumbnailURL
         HStack(spacing: 12) {
-            KFImage(video.channelThumbnailURL)
+            KFImage(avatarURL)
                 .thumbnail(size: CGSize(width: 32, height: 32)) {
                     Circle().fill(.gray.opacity(0.2))
+                        .overlay {
+                            if player.isMusicPlayback {
+                                Image(systemName: "person.fill")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                 }
                 .resizable()
                 .scaledToFill()
                 .frame(width: 32, height: 32)
                 .clipShape(Circle())
+                .id(avatarURL)
+                .accessibilityHidden(true)
 
             Text(video.channelName).font(.subheadline)
             Spacer()
@@ -785,7 +830,7 @@ struct FullScreenPlayer: View {
 
             Spacer(minLength: 0)
 
-            if showsPanelToggle {
+            if showsPanelToggle && !player.isMusicPlayback {
                 queueToggleButton
                 Spacer(minLength: 0)
             }
@@ -795,11 +840,13 @@ struct FullScreenPlayer: View {
     }
 
     private var hasPrevious: Bool {
+        if player.isMusicPlayback { return player.hasPreviousMusicTrack }
         guard let current = player.queue.current else { return false }
         return player.queue.items.firstIndex(of: current).map { $0 > 0 } ?? false
     }
 
     private var hasNext: Bool {
+        if player.isMusicPlayback { return player.hasNextMusicTrack }
         guard let current = player.queue.current else { return false }
         return player.queue.items.firstIndex(of: current).map { $0 + 1 < player.queue.items.count } ?? false
     }
@@ -821,6 +868,28 @@ struct FullScreenPlayer: View {
     }
 
     private func makeMoreActions() -> [UIMenuElement] {
+        if player.isMusicPlayback {
+            guard let track = player.currentMusicTrack else { return [playbackSpeedMenu] }
+            let downloads = MusicDownloadManager.shared
+            let isDownloaded = downloads.isDownloaded(track.id)
+            let isDownloading = downloads.isDownloading(track.id)
+            let downloadTitle: LocalizedStringResource
+            if isDownloaded { downloadTitle = "Downloaded" }
+            else if isDownloading { downloadTitle = "Downloading Song…" }
+            else { downloadTitle = "Download Song" }
+            return [
+                playbackSpeedMenu,
+                menuAction("Add to Playlist", image: "text.badge.plus") { addToMusicPlaylistTrack = track },
+                menuAction(downloadTitle, image: isDownloaded ? "checkmark.circle" : "arrow.down.circle",
+                           attributes: isDownloaded || isDownloading ? .disabled : []) {
+                    Task {
+                        do { try await downloads.download(track) }
+                        catch is CancellationError { }
+                        catch { downloadError = ErrorState(from: error) }
+                    }
+                }
+            ]
+        }
         guard let video = player.currentVideo else { return [] }
 
         var playback: [UIMenuElement] = [

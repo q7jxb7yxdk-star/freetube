@@ -21,6 +21,11 @@ struct LibraryScreen: View {
                 accountSection
                 Section {
                     NavigationLink {
+                        MusicPlaylistsScreen()
+                    } label: {
+                        Label("Music Playlists", systemImage: "music.note.list")
+                    }
+                    NavigationLink {
                         HistoryScreen(showsYouTubeHistory: accountModel.info != nil)
                     } label: {
                         Label("Watch history", systemImage: "clock.fill")

@@ -61,6 +61,8 @@ nonisolated struct RemoteFormat: Identifiable, Sendable, Hashable {
     let vbr: Double?
     /// Total audio bitrate in kbps (yt-dlp `abr`).
     let abr: Double?
+    /// Total format bitrate in kbps (yt-dlp `tbr`). Includes container overhead when present.
+    let tbr: Double?
     /// Expected/actual file size in bytes. yt-dlp returns either `filesize` or
     /// `filesize_approx`; we coalesce.
     let filesize: Int64?

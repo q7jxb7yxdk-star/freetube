@@ -70,6 +70,16 @@ struct DownloadsScreen: View {
     var body: some View {
         NavigationStack {
             List(selection: $selectedIDs) {
+                if !isSelecting {
+                    Section {
+                        NavigationLink {
+                            MusicDownloadsScreen()
+                        } label: {
+                            Label("Music", systemImage: "music.note")
+                        }
+                    }
+                }
+
                 if !inProgress.isEmpty {
                     Section("Transfer queue") {
                         ForEach(inProgress) { snapshot in

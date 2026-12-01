@@ -238,6 +238,7 @@ private struct MiniPlayerBar: View {
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel(Text("Next"))
+                .disabled(player.isMusicPlayback && !player.hasNextMusicTrack)
             }
             .buttonStyle(.plain)
         }

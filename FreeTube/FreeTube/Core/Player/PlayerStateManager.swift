@@ -101,6 +101,18 @@ final class PlayerStateManager {
 
     private(set) var currentVideo: Video?
     private(set) var isFromURLFile = false
+    private(set) var isMusicPlayback = false
+    private(set) var isPlayingDownloadedMusic = false
+    private(set) var musicBitrate: MusicAudioBitrate?
+    private(set) var musicArtistThumbnailURL: URL?
+    private var musicQueue: [MusicSearchTrack] = []
+    private var musicQueueIndex = 0
+    var currentMusicTrack: MusicSearchTrack? {
+        guard isMusicPlayback, musicQueue.indices.contains(musicQueueIndex) else { return nil }
+        return musicQueue[musicQueueIndex]
+    }
+    var hasPreviousMusicTrack: Bool { isMusicPlayback && musicQueueIndex > 0 }
+    var hasNextMusicTrack: Bool { isMusicPlayback && musicQueueIndex + 1 < musicQueue.count }
     /// Cached artwork for the current video. Used both to populate `MPNowPlayingInfoCenter`
     /// (lock-screen + Control Center) and (in the future) any in-app UI that wants a UIImage rather
     /// than the SwiftUI `Image`. Refreshed when the current video changes.
@@ -123,7 +135,7 @@ final class PlayerStateManager {
     private(set) var isLoadingYouTubeSubtitleTrack = false
     var youtubeSubtitleLoadFailed = false
     var canLoadYouTubeSubtitles: Bool {
-        canChangePlaybackOptions && !isFromURLFile && !isAirPlayMode && currentVideo?.isLive == false
+        canChangePlaybackOptions && !isFromURLFile && !isMusicPlayback && !isAirPlayMode && currentVideo?.isLive == false
     }
     var youtubeSubtitleText: String? {
         guard canLoadYouTubeSubtitles, selectedYouTubeSubtitleID != nil else { return nil }
@@ -230,6 +242,12 @@ final class PlayerStateManager {
     private var itemStatusObservation: NSKeyValueObservation?
     private var presentationSizeObservation: NSKeyValueObservation?
     private var itemErrorLogObservation: NSObjectProtocol?
+    private var musicAccessLogObservation: NSObjectProtocol?
+    private var musicBitrateTask: Task<Void, Never>?
+    private var musicArtistThumbnailTask: Task<Void, Never>?
+    private var musicHLSFormatEstimate: MusicAudioBitrate?
+    private var pendingMusicDownloadSource: MusicAudioCandidate?
+    private var nextMusicBitrateSampleTime: ContinuousClock.Instant = .now
     private var playerErrorObservation: NSKeyValueObservation?
     private var defaultRateObservation: NSKeyValueObservation?
     private var externalPlaybackObservation: NSKeyValueObservation?
@@ -454,6 +472,8 @@ final class PlayerStateManager {
         )
         currentVideo = synthetic
         isFromURLFile = true
+        isMusicPlayback = false
+        musicQueue.removeAll()
         let progressID = Self.thumbnailProgressID(forLink: originalURL)
         linkProgressID = progressID
         // Bypass the queue's YouTube-related tracking — URL files don't participate in the
@@ -476,6 +496,40 @@ final class PlayerStateManager {
         }
     }
 
+    /// Plays one Music result, preferring its saved audio file when available.
+    func loadMusic(_ track: MusicSearchTrack) {
+        playMusicPlaylist([track])
+    }
+
+    /// Takes a snapshot so editing a saved playlist cannot change the active playback order.
+    func playMusicPlaylist(_ tracks: [MusicSearchTrack], startingAt index: Int = 0) {
+        guard tracks.indices.contains(index) else { return }
+        musicQueue = tracks
+        playMusicQueueTrack(at: index, expandPlayer: true)
+    }
+
+    private func playMusicQueueTrack(at index: Int, expandPlayer: Bool) {
+        guard musicQueue.indices.contains(index) else { return }
+        musicQueueIndex = index
+        let track = musicQueue[index]
+        let video = Video(
+            id: track.id, title: track.title, channelID: "", channelName: track.artist,
+            channelThumbnailURL: nil, thumbnailURL: track.thumbnailURL, duration: track.duration,
+            viewCount: nil, publishedAt: nil, descriptionSnippet: nil, isLive: false, isShort: false
+        )
+        load(video, skipRecommendations: true, expandPlayer: expandPlayer, musicPlayback: true)
+        guard let channelID = track.artistChannelID else { return }
+        let videoID = track.id
+        musicArtistThumbnailTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let service = ChannelService(client: .anonymousPlayback)
+            let thumbnailURL = try? await service.fetchChannelThumbnail(id: channelID)
+            guard !Task.isCancelled, let self, self.isMusicPlayback, self.currentVideo?.id == videoID else { return }
+            self.musicArtistThumbnailURL = thumbnailURL
+            self.musicArtistThumbnailTask = nil
+        }
+    }
+
     /// Loads a YouTube video and opens the player. When history resume is enabled, the YouTube
     /// account position takes priority over the local fallback. Explicit positions still work.
     func load(
@@ -485,12 +539,13 @@ final class PlayerStateManager {
         startAt: TimeInterval = 0,
         resumeFromLocalHistory: Bool = false,
         resumeFromDeviceHistory: Bool = false,
-        expandPlayer: Bool = true
+        expandPlayer: Bool = true,
+        musicPlayback: Bool = false
     ) {
         log.info("load(\(video.id, privacy: .public)) autoplay=\(autoplay, privacy: .public) skipRecs=\(skipRecommendations, privacy: .public) startAt=\(startAt, privacy: .public)s")
         queueAcceptsRecommendations = !skipRecommendations
         playbackResolutionTask?.cancel()
-        resetStreamResolution(keepingAirPlay: isAirPlayMode)
+        resetStreamResolution(keepingAirPlay: isAirPlayMode && !musicPlayback)
         // Stop the previous video while the selected video's playback URL resolves.
         if isPlaying {
             log.info("load: pausing current playback before resolving new video")
@@ -502,10 +557,12 @@ final class PlayerStateManager {
         }
         currentVideo = video
         isFromURLFile = false
-        shouldRecordWatchHistory = true
+        isMusicPlayback = musicPlayback
+        if !musicPlayback { musicQueue.removeAll() }
+        shouldRecordWatchHistory = !musicPlayback
         // Keep the queue coherent. Fresh taps from search/home append the video; subsequent calls
         // from `playNext()` / `playPrevious()` find it already there and just update `currentIndex`.
-        queue.setCurrent(video)
+        if !musicPlayback { queue.setCurrent(video) }
         miniPlayerVisible = true
         loadState = .resolving
         if expandPlayer { fullScreenPresented = true }
@@ -518,6 +575,10 @@ final class PlayerStateManager {
         refreshArtwork(for: video)
         playbackResolutionTask = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
+            if musicPlayback {
+                await self.startMusicPlayback(videoID: video.id)
+                return
+            }
             var requestedPosition = startAt
             if resumeFromLocalHistory || resumeFromDeviceHistory, startAt == 0, !video.isLive {
                 if !resumeFromDeviceHistory, let accountPosition = await HistoryService().resumePosition(for: video) {
@@ -559,7 +620,7 @@ final class PlayerStateManager {
     static func thumbnailProgressID(forLink url: String) -> String { "link:\(url)" }
 
     var currentThumbnailProgressID: String? {
-        guard let video = currentVideo, !video.isLive else { return nil }
+        guard !isMusicPlayback, let video = currentVideo, !video.isLive else { return nil }
         return linkProgressID ?? video.id
     }
 
@@ -945,6 +1006,10 @@ final class PlayerStateManager {
     }
 
     func playNext() {
+        if isMusicPlayback {
+            playMusicQueueTrack(at: musicQueueIndex + 1, expandPlayer: false)
+            return
+        }
         log.info("playNext() — queue size=\(self.queue.items.count, privacy: .public) currentIndex=\(self.queue.currentIndex, privacy: .public)")
         if let next = queue.advance() {
             load(next, expandPlayer: false)
@@ -963,10 +1028,10 @@ final class PlayerStateManager {
         log.info("playNext: queue at end, refilling recs from seed=\(seed.id, privacy: .public)")
         let currentVideoID = currentVideo?.id
         Task { [weak self] in
-            guard let self, self.currentVideo?.id == currentVideoID else { return }
+            guard let self, !self.isMusicPlayback, self.currentVideo?.id == currentVideoID else { return }
             let countBefore = self.queue.items.count
             await self.fillQueueWithRecommendations(for: seed)
-            guard self.currentVideo?.id == currentVideoID else { return }
+            guard !self.isMusicPlayback, self.currentVideo?.id == currentVideoID else { return }
             guard self.queue.items.count > countBefore else {
                 self.log.notice("playNext: refill produced no new items, giving up")
                 return
@@ -978,6 +1043,10 @@ final class PlayerStateManager {
     }
 
     func playPrevious() {
+        if isMusicPlayback {
+            playMusicQueueTrack(at: musicQueueIndex - 1, expandPlayer: false)
+            return
+        }
         log.info("playPrevious() — queue size=\(self.queue.items.count, privacy: .public) currentIndex=\(self.queue.currentIndex, privacy: .public)")
         guard let previous = queue.previous() else {
             log.notice("playPrevious: at start of queue, nothing to go back to")
@@ -995,6 +1064,8 @@ final class PlayerStateManager {
         miniPlayerVisible = false
         fullScreenPresented = false
         currentVideo = nil
+        isMusicPlayback = false
+        musicQueue.removeAll()
         loadState = .idle
         player.removeAllItems()
         NowPlayingCenter.clear()
@@ -1019,6 +1090,17 @@ final class PlayerStateManager {
 
     private func resetStreamResolution(keepingAirPlay: Bool = false) {
         cancelStreamResumeCheck()
+        musicArtistThumbnailTask?.cancel()
+        musicArtistThumbnailTask = nil
+        musicArtistThumbnailURL = nil
+        if let token = musicAccessLogObservation { NotificationCenter.default.removeObserver(token) }
+        musicAccessLogObservation = nil
+        musicBitrateTask?.cancel()
+        musicBitrateTask = nil
+        musicBitrate = nil
+        musicHLSFormatEstimate = nil
+        pendingMusicDownloadSource = nil
+        isPlayingDownloadedMusic = false
         streamRecoveryTask?.cancel()
         streamRecoveryTask = nil
         requiresBufferedStreamRecovery = false
@@ -1223,13 +1305,18 @@ final class PlayerStateManager {
     }
 
     private static func streamURLHasExpired(_ url: URL) -> Bool {
+        guard let expiry = streamURLExpiration(url) else { return false }
+        return expiry <= .now
+    }
+
+    private static func streamURLExpiration(_ url: URL) -> Date? {
         // YouTube uses an expire query parameter for direct media and a path component for HLS.
         let queryExpiry = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
             .first(where: { $0.name == "expire" })?.value
         let path = url.pathComponents
         let pathExpiry = path.firstIndex(of: "expire").flatMap { path.dropFirst($0 + 1).first }
-        guard let expiry = (queryExpiry ?? pathExpiry).flatMap(TimeInterval.init), expiry > 0 else { return false }
-        return expiry <= Date.now.timeIntervalSince1970
+        guard let expiry = (queryExpiry ?? pathExpiry).flatMap(TimeInterval.init), expiry.isFinite, expiry > 0 else { return nil }
+        return Date(timeIntervalSince1970: expiry)
     }
 
     private func recoverStream(reason: String, from position: TimeInterval? = nil, requireBufferedVideo: Bool = false) {
@@ -1560,17 +1647,20 @@ final class PlayerStateManager {
             let video = await Self.nativeCodec(in: tracks, mediaType: .video)
             let audio = await Self.nativeCodec(in: tracks, mediaType: .audio)
             let itag = kind == .hlsMaster ? nil : YouTubeMediaDiagnostics.itag(in: (item.asset as? AVURLAsset)?.url)
-            let accessLog: AVPlayerItemAccessLog?
-            if #available(iOS 27.0, *) {
-                accessLog = await item.accessLog
-            } else {
-                accessLog = item.accessLog()
-            }
+            let accessLog = await Self.accessLog(for: item)
             let accessItag = YouTubeMediaDiagnostics.itag(in: accessLog?.events.last?.uri.flatMap { URL(string: $0) })
             guard !Task.isCancelled, self.vlcPlayback == nil, self.player.currentItem === item,
                   self.player.timeControlStatus == .playing, self.activeStreamKind == kind else { return }
             self.logPlaybackDiagnostic(file: file, engine: "AVPlayer", kind: kind, codecs: (video, audio),
                                        size: item.presentationSize, itag: itag, accessItag: accessItag)
+        }
+    }
+
+    private static func accessLog(for item: AVPlayerItem) async -> AVPlayerItemAccessLog? {
+        if #available(iOS 27.0, *) {
+            return await item.accessLog
+        } else {
+            return item.accessLog()
         }
     }
 
@@ -1693,6 +1783,7 @@ final class PlayerStateManager {
         flushWatchHistory(state: .paused)
         clearNativeTracks()
         if vlcPlayback == nil { playbackResolution = nil }
+        player.actionAtItemEnd = isMusicPlayback ? .pause : .advance
         player.removeAllItems()
         player.insert(item, after: nil)
         log.debug("loadItem: queue size after insert=\(self.player.items().count, privacy: .public)")
@@ -1780,6 +1871,142 @@ final class PlayerStateManager {
                 disableStreamSubtitles()
             }
         }
+    }
+
+    private func startMusicPlayback(videoID: String) async {
+        if let url = MusicDownloadManager.shared.localFile(for: videoID) {
+            let item = AVPlayerItem(url: url)
+            if await prepareStream(item, label: "Music offline audio"), !Task.isCancelled {
+                isPlayingDownloadedMusic = true
+                loadState = .readyToPlay
+                syncNativePlaybackState()
+                play()
+                readDownloadedMusicBitrate(for: item)
+                return
+            }
+        }
+        guard !Task.isCancelled else { return }
+        await playMusicStream(videoID: videoID)
+    }
+
+    private func readDownloadedMusicBitrate(for item: AVPlayerItem) {
+        musicBitrateTask = Task { [weak self, weak item] in
+            defer { if !Task.isCancelled { self?.musicBitrateTask = nil } }
+            guard let item, let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
+                  let track = tracks.first, let rate = try? await track.load(.estimatedDataRate),
+                  !Task.isCancelled, let self, self.player.currentItem === item,
+                  let bitrate = MusicAudioBitrate(kilobitsPerSecond: Double(rate) / 1_000,
+                                                  source: .localTrackEstimate) else { return }
+            self.updateMusicBitrate(bitrate)
+        }
+    }
+
+    private func playMusicStream(videoID: String) async {
+        var attempted: Set<URL> = []
+        var resolvedSource = false
+        let videoService = VideoService(client: .anonymousPlayback)
+        do {
+            let info = try await videoService.fetchInfoViaTVHTML5(id: videoID)
+            resolvedSource = true
+            let candidates = MusicAudioCandidate.directAAC(from: info.formats)
+            if await tryMusicStreams(candidates, source: "YouTubeKit", attempted: &attempted) { return }
+        } catch {
+            if !Task.isCancelled { logMusicResolutionFailure(error, source: "YouTubeKit") }
+        }
+
+        let infoService = YtDlpInfoService()
+        for useVisionOSClient in [false, true] {
+            guard !Task.isCancelled else { return }
+            let source = useVisionOSClient ? "yt-dlp visionOS" : "yt-dlp"
+            do {
+                let media = try await infoService.probe(
+                    url: "https://www.youtube.com/watch?v=\(videoID)", useVisionOSClient: useVisionOSClient
+                )
+                resolvedSource = true
+                let candidates = MusicAudioCandidate.fromProbe(media.formats)
+                if await tryMusicStreams(candidates, source: source, attempted: &attempted) { return }
+            } catch {
+                if !Task.isCancelled { logMusicResolutionFailure(error, source: source) }
+            }
+        }
+        guard !Task.isCancelled else { return }
+        if !attempted.isEmpty {
+            loadState = .failed(String(localized: "The player could not open this song's audio streams."))
+        } else if resolvedSource {
+            loadState = .failed(String(localized: "No playable audio-only track was found for this song."))
+        } else {
+            loadState = .failed(String(localized: "Could not retrieve audio streams for this song."))
+        }
+        updateNowPlaying()
+    }
+
+    private func tryMusicStreams(
+        _ candidates: [MusicAudioCandidate], source: String, attempted: inout Set<URL>
+    ) async -> Bool {
+        log.info("Music source \(source, privacy: .public) offered \(candidates.count, privacy: .public) audio candidates")
+        var attemptsByKind: [MusicAudioCandidate.Kind: Int] = [:]
+        for candidate in candidates {
+            guard !Task.isCancelled else { return false }
+            guard attemptsByKind[candidate.kind, default: 0] < 2,
+                  attempted.insert(candidate.url).inserted else { continue }
+            attemptsByKind[candidate.kind, default: 0] += 1
+            let label = "Music \(source) \(candidate.kind.rawValue) format \(candidate.formatID)"
+            let item = AVPlayerItem(url: candidate.url)
+            guard await prepareStream(item, label: label) else { continue }
+            guard !Task.isCancelled else { return false }
+            if let bitrate = candidate.bitrate { updateMusicBitrate(bitrate) }
+            if candidate.kind == .hlsAudio {
+                pendingMusicDownloadSource = candidate
+                musicHLSFormatEstimate = candidate.bitrate
+                observeMusicBitrate(for: item)
+            }
+            loadState = .readyToPlay
+            syncNativePlaybackState()
+            play()
+            return true
+        }
+        return false
+    }
+
+    private func observeMusicBitrate(for item: AVPlayerItem) {
+        musicAccessLogObservation = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.newAccessLogEntryNotification, object: item, queue: .main
+        ) { [weak self, weak item] _ in
+            MainActor.assumeIsolated {
+                guard let self, let item, self.player.currentItem === item else { return }
+                self.refreshMusicBitrate(for: item)
+            }
+        }
+        refreshMusicBitrate(for: item)
+    }
+
+    private func refreshMusicBitrate(for item: AVPlayerItem) {
+        guard musicBitrateTask == nil else { return }
+        nextMusicBitrateSampleTime = ContinuousClock.now.advanced(by: .seconds(3))
+        musicBitrateTask = Task { [weak self, weak item] in
+            defer { if !Task.isCancelled { self?.musicBitrateTask = nil } }
+            guard let item, let event = await Self.accessLog(for: item)?.events.last,
+                  !Task.isCancelled, let self, self.isMusicPlayback, self.player.currentItem === item else { return }
+            if let bitrate = MusicAudioBitrate.hls(
+                audioAverageBps: event.averageAudioBitrate, formatEstimate: self.musicHLSFormatEstimate,
+                advertisedAverageBps: event.indicatedAverageBitrate,
+                downloadedBytes: event.numberOfBytesTransferred, downloadedDuration: event.segmentsDownloadedDuration
+            ) {
+                self.updateMusicBitrate(bitrate)
+            }
+        }
+    }
+
+    private func updateMusicBitrate(_ bitrate: MusicAudioBitrate) {
+        guard musicBitrate != bitrate, !(musicBitrate?.isEstimated == false && bitrate.isEstimated) else { return }
+        musicBitrate = bitrate
+        let videoID = currentVideo?.id ?? "unknown"
+        log.info("Music bitrate: id=\(videoID, privacy: .public) kbps=\(bitrate.kilobitsPerSecond, privacy: .public) source=\(bitrate.source.rawValue, privacy: .public)")
+    }
+
+    private func logMusicResolutionFailure(_ error: Error, source: String) {
+        let details = error as NSError
+        log.notice("Music source \(source, privacy: .public) failed domain=\(details.domain, privacy: .public) code=\(details.code, privacy: .public)")
     }
 
     private func resolveAndPlay(
@@ -2278,10 +2505,10 @@ final class PlayerStateManager {
     /// the queue. This is what makes the player behave like the YouTube app: tap any video and a
     /// fresh "up next" queue is ready to advance when the current track ends.
     private func fillQueueWithRecommendations(for seed: Video) async {
-        guard let currentVideoID = currentVideo?.id else { return }
+        guard !isMusicPlayback, let currentVideoID = currentVideo?.id else { return }
         do {
             let info = try await VideoService().fetchMoreInfo(id: seed.id)
-            guard !Task.isCancelled, currentVideo?.id == currentVideoID else { return }
+            guard !Task.isCancelled, !isMusicPlayback, currentVideo?.id == currentVideoID else { return }
             if let video = currentVideo, video.id == seed.id, video.channelThumbnailURL == nil,
                let channelThumbnailURL = info.video.channelThumbnailURL {
                 currentVideo = Video(
@@ -2326,6 +2553,17 @@ final class PlayerStateManager {
                     let total = item.duration.seconds
                     if total.isFinite { self.duration = total }
                     if self.player.timeControlStatus == .playing {
+                        if let source = self.pendingMusicDownloadSource, let track = self.currentMusicTrack,
+                           self.elapsed > 0, total.isFinite, total > 0 {
+                            MusicDownloadManager.shared.rememberPlayedHLS(
+                                source, trackID: track.id, duration: total, urlExpiry: Self.streamURLExpiration(source.url)
+                            )
+                            self.pendingMusicDownloadSource = nil
+                        }
+                        if self.musicAccessLogObservation != nil, self.musicBitrate?.isEstimated != false,
+                           ContinuousClock.now >= self.nextMusicBitrateSampleTime {
+                            self.refreshMusicBitrate(for: item)
+                        }
                         self.sampleNativePlaybackDiagnostics(item)
                         self.nativeProgressItem = item
                         self.saveThumbnailProgress(at: item.currentTime().seconds, mediaDuration: total)
@@ -2381,10 +2619,17 @@ final class PlayerStateManager {
                 }
                 self.isHoldingPlaybackBoost = false
                 self.endWatchHistory(at: item.currentTime().seconds)
-                self.shouldRecordWatchHistory = !self.isFromURLFile
+                self.shouldRecordWatchHistory = !self.isFromURLFile && !self.isMusicPlayback
                 self.isPlaying = false
+                if self.isMusicPlayback {
+                    if self.hasNextMusicTrack {
+                        self.playNext()
+                        return
+                    }
+                    self.player.seek(to: .zero)
+                }
                 self.updateNowPlaying()
-                if self.preferences.autoplayNext, !self.isFromURLFile { self.playNext() }
+                if self.preferences.autoplayNext, !self.isFromURLFile, !self.isMusicPlayback { self.playNext() }
             }
         }
 

@@ -56,17 +56,7 @@ final class ChannelService: ChannelServicing {
 
     func fetchChannel(id: String) async throws -> ChannelDetails {
         log.info("fetchChannel(\(id, privacy: .public))")
-        let response: ChannelInfosResponse
-        do {
-            response = try await ChannelInfosResponse.sendThrowingRequest(
-                youtubeModel: client.model,
-                data: [.browseId: id]
-            )
-        } catch {
-            log.error("ChannelInfosResponse failed for \(id, privacy: .public): \(String(describing: error), privacy: .public)")
-            throw YouTubeServiceError.network(error)
-        }
-
+        let response = try await fetchChannelResponse(id: id)
         let channel = mapChannel(from: response, channelID: id)
 
         // Issue all four tab fetches concurrently. Each helper short-circuits when the base
@@ -97,6 +87,24 @@ final class ChannelService: ChannelServicing {
             directs: directsTab.videoTab,
             playlists: extractPlaylistTab(from: merged)
         )
+    }
+
+    /// Reads the channel avatar from the base response without requesting secondary tabs.
+    func fetchChannelThumbnail(id: String) async throws -> URL? {
+        let response = try await fetchChannelResponse(id: id)
+        return Mappers.bestThumbnailURL(response.avatarThumbnails)
+    }
+
+    private func fetchChannelResponse(id: String) async throws -> ChannelInfosResponse {
+        do {
+            return try await ChannelInfosResponse.sendThrowingRequest(
+                youtubeModel: client.model,
+                data: [.browseId: id]
+            )
+        } catch {
+            log.error("ChannelInfosResponse failed for \(id, privacy: .public): \(String(describing: error), privacy: .public)")
+            throw YouTubeServiceError.network(error)
+        }
     }
 
     // MARK: - Pagination

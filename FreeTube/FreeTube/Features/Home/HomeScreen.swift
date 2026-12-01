@@ -37,6 +37,14 @@ struct HomeScreen: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                Picker("Search source", selection: $searchModel.mode) {
+                    Text(verbatim: "YouTube").tag(SearchViewModel.Mode.youtube)
+                    Text("Music").tag(SearchViewModel.Mode.music)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+
                 if MacIntegration.isRunningOnMac {
                     MacInlineSearchField(query: $searchModel.query) {
                         Task { await runSearch() }
@@ -57,7 +65,7 @@ struct HomeScreen: View {
             .modifier(ConditionalSearchable(
                 text: $searchModel.query,
                 enabled: !MacIntegration.isRunningOnMac,
-                prompt: "Search YouTube"
+                prompt: searchModel.mode == .music ? String(localized: "Search YouTube Music") : "Search YouTube"
             ))
             .onSubmit(of: .search) {
                 Task { await runSearch() }
@@ -70,7 +78,7 @@ struct HomeScreen: View {
                 }
             }
             .refreshable {
-                if isSearchActive {
+                if isSearchActive || searchModel.mode == .music {
                     await searchModel.submit()
                 } else {
                     await model.refresh()
@@ -92,7 +100,7 @@ struct HomeScreen: View {
 
     @ViewBuilder
     private func tabContent(videoColumnCount: Int) -> some View {
-        if isSearchActive {
+        if isSearchActive || searchModel.mode == .music {
             SearchContent(model: searchModel, videoColumnCount: videoColumnCount) {
                 Task { await runSearch() }
             }
@@ -219,6 +227,10 @@ struct HomeScreen: View {
     private func runSearch() async {
         let trimmed = searchModel.query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if searchModel.mode == .music {
+            await searchModel.submit()
+            return
+        }
         if let existing = history.first(where: { $0.query == trimmed }) {
             existing.searchedAt = .now
         } else {

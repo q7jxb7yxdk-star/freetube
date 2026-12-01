@@ -17,13 +17,16 @@ struct SearchContent: View {
     let onRunSearch: () -> Void
     @Environment(PlayerStateManager.self) private var player
     @Environment(\.modelContext) private var modelContext
+    @State private var playlistTrack: MusicSearchTrack?
 
     /// Recently entered search queries, newest first. Tapping one re-runs the search.
     @Query(sort: \SearchHistoryEntry.searchedAt, order: .reverse) private var history: [SearchHistoryEntry]
 
     var body: some View {
         Group {
-            if let results = model.results {
+            if model.mode == .music {
+                musicContent
+            } else if let results = model.results {
                 resultsList(results)
             } else if !model.suggestions.isEmpty {
                 ScrollView {
@@ -44,7 +47,81 @@ struct SearchContent: View {
                 )
             }
         }
+        .sheet(item: $playlistTrack) { track in
+            MusicPlaylistPicker(track: track)
+        }
         .errorToast($model.errorState)
+    }
+
+    @ViewBuilder
+    private var musicContent: some View {
+        if model.isLoading {
+            LoadingView()
+        } else if let failure = model.musicSearchFailure {
+            switch failure {
+            case .restrictedSearch:
+                ContentUnavailableView("Music search is unavailable in Restricted search mode.",
+                                       systemImage: "lock")
+            case .unreadableResults:
+                ContentUnavailableView("Could not read song results", systemImage: "exclamationmark.triangle",
+                                       description: Text("YouTube Music returned a response FreeTube could not read."))
+            case .requestFailed(let message):
+                ContentUnavailableView("Music search failed", systemImage: "exclamationmark.triangle",
+                                       description: Text(verbatim: message))
+            }
+        } else if let tracks = model.musicResults {
+            if tracks.isEmpty {
+                ContentUnavailableView("No songs found", systemImage: "music.note")
+            } else {
+                List(tracks) { track in
+                    musicRow(track)
+                }
+                .listStyle(.plain)
+            }
+        } else {
+            if model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                MusicHomeScreen()
+            } else {
+                ContentUnavailableView("Search YouTube Music", systemImage: "music.note",
+                                       description: Text("Enter a song or artist, then submit your search."))
+            }
+        }
+    }
+
+    private func musicRow(_ track: MusicSearchTrack) -> some View {
+        HStack {
+            Button {
+                player.loadMusic(track)
+            } label: {
+                Label {
+                    VStack(alignment: .leading) {
+                        Text(track.title)
+                        if !track.artist.isEmpty {
+                            Text(track.artist)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } icon: {
+                    Image(systemName: "music.note")
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button { playlistTrack = track } label: {
+                    Label("Add to Playlist", systemImage: "text.badge.plus")
+                }
+                MusicDownloadMenuButton(track: track) { model.errorState = $0 }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(Text("More Actions"))
+        }
     }
 
     @ViewBuilder

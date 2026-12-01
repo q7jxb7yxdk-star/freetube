@@ -10,6 +10,8 @@ import YouTubeKit
 /// own each response.
 nonisolated final class YouTubeKitClient: @unchecked Sendable {
     static let shared = YouTubeKitClient()
+    /// Music playback uses a separate guest model and never receives account cookies.
+    static let anonymousPlayback = YouTubeKitClient()
 
     /// Default iOS-client model. Returns HLS manifest URLs when available (great for music videos),
     /// but its per-format `/videoplayback` URLs are PoT-protected → segment fetches 403.

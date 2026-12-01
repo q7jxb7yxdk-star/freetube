@@ -226,6 +226,7 @@ final class YtDlpInfoService: Sendable {
         let fpsRaw = fmt.checking["fps"].flatMap(Double.init) ?? 0
         let vbrRaw = fmt.checking["vbr"].flatMap(Double.init) ?? 0
         let abrRaw = fmt.checking["abr"].flatMap(Double.init) ?? 0
+        let tbrRaw = fmt.checking["tbr"].flatMap(Double.init) ?? 0
 
         // `filesize` is preferred; `filesize_approx` is yt-dlp's estimate for streaming
         // formats. We treat either as good enough — the UI labels just say "≈ N MB".
@@ -265,6 +266,7 @@ final class YtDlpInfoService: Sendable {
             acodec: acodec,
             vbr: vbrRaw > 0 ? vbrRaw : nil,
             abr: abrRaw > 0 ? abrRaw : nil,
+            tbr: tbrRaw > 0 ? tbrRaw : nil,
             filesize: sizeInt > 0 ? sizeInt : nil,
             protocolKind: protocolKind,
             rawProtocol: protocolStr,
