@@ -16,6 +16,7 @@ final class SessionManager {
 
     /// Call exactly once during `FreeTubeApp.init` or `RootView.onAppear`.
     func bootstrap() async {
+        AccountThumbnailProgress.shared.reset()
         if let header = store.loadHeader(), !header.isEmpty {
             client.applyCookies(header)
             AuthState.shared.status = .loggedIn(displayName: nil)
@@ -26,19 +27,23 @@ final class SessionManager {
         }
         // Visitor data is needed even for anonymous video requests. See YouTubeKitClient.ensureVisitorData().
         await client.ensureVisitorData()
+        AccountThumbnailProgress.shared.refreshIfNeeded()
         log.info("[session] bootstrap: visitor data ensured")
     }
 
     func signIn(with header: String) async {
         log.info("[session] signIn called — header length=\(header.count, privacy: .public)")
+        AccountThumbnailProgress.shared.reset()
         store.storeHeader(header)
         client.applyCookies(header)
         AuthState.shared.status = .loggedIn(displayName: nil)
+        AccountThumbnailProgress.shared.refreshIfNeeded()
         log.info("[session] signIn complete → status=.loggedIn")
     }
 
     func signOut() async {
         log.info("[session] signOut called")
+        AccountThumbnailProgress.shared.reset()
         store.clear()
         client.applyCookies("")
         // Drop the visitor token too — if cookies were stale, the token they were paired with may

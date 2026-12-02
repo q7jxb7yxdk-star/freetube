@@ -34,7 +34,8 @@ nonisolated enum Mappers {
             publishedRelative: yt.timePosted,
             descriptionSnippet: nil,
             isLive: yt.timeLength == "live",
-            isShort: false
+            isShort: false,
+            thumbnailWatchPosition: yt.startTime.map { TimeInterval($0) }
         )
     }
 

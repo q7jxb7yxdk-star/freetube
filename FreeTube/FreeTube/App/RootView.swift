@@ -89,7 +89,10 @@ struct RootView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { player.didEnterBackground() }
-            if phase == .active { player.didBecomeActive() }
+            if phase == .active {
+                player.didBecomeActive()
+                AccountThumbnailProgress.shared.refreshIfNeeded()
+            }
         }
         // Force a light-content status bar (white glyphs) while the full-screen player is up.
         // SwiftUI's `.preferredColorScheme(.dark)` on the popup content doesn't propagate through

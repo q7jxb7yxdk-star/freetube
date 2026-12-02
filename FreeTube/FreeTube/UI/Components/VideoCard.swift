@@ -39,29 +39,31 @@ struct VideoCard: View {
     }
 
     private var thumbnail: some View {
-        ZStack(alignment: .bottomTrailing) {
-            KFImage(video.thumbnailURL)
-                .thumbnail(size: CGSize(width: 400, height: 225)) {
-                    Color.gray.opacity(0.2)
-                }
-                .resizable()
-                .scaledToFill()
-                .frame(maxWidth: .infinity)
-                .aspectRatio(16/9, contentMode: .fill)
-                .clipped()
-                .overlay(alignment: .bottom) { ThumbnailWatchProgress(video: video) }
-
-            if !video.durationString.isEmpty {
-                Text(video.durationString)
-                    .font(.caption2)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(.black.opacity(0.75))
-                    .foregroundStyle(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                    .padding(6)
+        Color.clear
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .overlay {
+                KFImage(video.thumbnailURL)
+                    .thumbnail(size: CGSize(width: 400, height: 225)) {
+                        Color.gray.opacity(0.2)
+                    }
+                    .resizable()
+                    .scaledToFill()
             }
-        }
+            .clipped()
+            .overlay(alignment: .bottom) { ThumbnailWatchProgress(video: video) }
+            .overlay(alignment: .bottomTrailing) {
+                if !video.durationString.isEmpty {
+                    Text(video.durationString)
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.75))
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .padding(6)
+                }
+            }
+            .contentShape(Rectangle())
     }
 
     private var metadataRow: some View {

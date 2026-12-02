@@ -19,14 +19,9 @@ struct Video: Identifiable, Hashable, Sendable {
     let descriptionSnippet: String?
     let isLive: Bool
     let isShort: Bool
-}
+    let thumbnailWatchPosition: TimeInterval?
 
-extension Video {
-    /// Forwarding initializer that defaults `publishedRelative` to nil. Keeps the dozen
-    /// existing call sites that construct `Video` literally (in VideoService, PlaybackResolver,
-    /// LibraryScreen, DownloadsScreen, etc.) compiling without each one being touched — only
-    /// places that have a real value (Mappers, channel/playlist backfill) need to pass it.
-    init(
+    nonisolated init(
         id: String,
         title: String,
         channelID: String,
@@ -36,25 +31,26 @@ extension Video {
         duration: TimeInterval?,
         viewCount: Int?,
         publishedAt: Date?,
+        publishedRelative: String? = nil,
         descriptionSnippet: String?,
         isLive: Bool,
-        isShort: Bool
+        isShort: Bool,
+        thumbnailWatchPosition: TimeInterval? = nil
     ) {
-        self.init(
-            id: id,
-            title: title,
-            channelID: channelID,
-            channelName: channelName,
-            channelThumbnailURL: channelThumbnailURL,
-            thumbnailURL: thumbnailURL,
-            duration: duration,
-            viewCount: viewCount,
-            publishedAt: publishedAt,
-            publishedRelative: nil,
-            descriptionSnippet: descriptionSnippet,
-            isLive: isLive,
-            isShort: isShort
-        )
+        self.id = id
+        self.title = title
+        self.channelID = channelID
+        self.channelName = channelName
+        self.channelThumbnailURL = channelThumbnailURL
+        self.thumbnailURL = thumbnailURL
+        self.duration = duration
+        self.viewCount = viewCount
+        self.publishedAt = publishedAt
+        self.publishedRelative = publishedRelative
+        self.descriptionSnippet = descriptionSnippet
+        self.isLive = isLive
+        self.isShort = isShort
+        self.thumbnailWatchPosition = thumbnailWatchPosition
     }
 }
 

@@ -260,6 +260,11 @@ final class ChannelVideosFallbackService: Sendable {
             ?? Mappers.canonicalThumbnailURL(for: videoID)
 
         let durationText = (json["lengthText"] as? [String: Any])?["simpleText"] as? String
+        let duration = parseDuration(durationText)
+        let overlays = json["thumbnailOverlays"] as? [[String: Any]] ?? []
+        let watchedPercent = overlays.lazy.compactMap { overlay in
+            (overlay["thumbnailOverlayResumePlaybackRenderer"] as? [String: Any])?["percentDurationWatched"] as? Double
+        }.first
         let viewText = (json["shortViewCountText"] as? [String: Any])?["simpleText"] as? String
             ?? ((json["shortViewCountText"] as? [String: Any])?["runs"] as? [[String: Any]])?
                 .compactMap { $0["text"] as? String }.joined()
@@ -272,13 +277,14 @@ final class ChannelVideosFallbackService: Sendable {
             channelName: channelName,
             channelThumbnailURL: nil,
             thumbnailURL: thumb,
-            duration: parseDuration(durationText),
+            duration: duration,
             viewCount: Mappers.parseAbbreviatedCount(viewText),
             publishedAt: nil,
             publishedRelative: publishedRel,
             descriptionSnippet: nil,
             isLive: durationText == nil,
-            isShort: false
+            isShort: false,
+            thumbnailWatchPosition: watchPosition(percent: watchedPercent, duration: duration)
         )
     }
 
@@ -326,9 +332,9 @@ final class ChannelVideosFallbackService: Sendable {
         // Duration: either thumbnailOverlayBadgeViewModel.thumbnailBadges[0]... or
         // thumbnailBottomOverlayViewModel.badges[0]... depending on which overlay variant
         // YouTube serves for the channel.
-        let overlays = ((json["contentImage"] as? [String: Any])?["thumbnailViewModel"] as? [String: Any])?["overlays"] as? [[String: Any]]
+        let overlays = ((json["contentImage"] as? [String: Any])?["thumbnailViewModel"] as? [String: Any])?["overlays"] as? [[String: Any]] ?? []
         let durationText: String? = {
-            for overlay in overlays ?? [] {
+            for overlay in overlays {
                 if let badges = (overlay["thumbnailOverlayBadgeViewModel"] as? [String: Any])?["thumbnailBadges"] as? [[String: Any]],
                    let text = (badges.first?["thumbnailBadgeViewModel"] as? [String: Any])?["text"] as? String {
                     return text
@@ -340,6 +346,18 @@ final class ChannelVideosFallbackService: Sendable {
             }
             return nil
         }()
+        let duration = parseDuration(durationText)
+        let watchedPercent = overlays.lazy.compactMap { overlay in
+            let bottomOverlay = overlay["thumbnailBottomOverlayViewModel"] as? [String: Any]
+            let progressBar = bottomOverlay?["progressBar"] as? [String: Any]
+            let progress = progressBar?["thumbnailOverlayProgressBarViewModel"] as? [String: Any]
+            return progress?["startPercent"] as? Double
+        }.first
+        let commandContext = (json["rendererContext"] as? [String: Any])?["commandContext"] as? [String: Any]
+        let onTap = commandContext?["onTap"] as? [String: Any]
+        let command = onTap?["innertubeCommand"] as? [String: Any]
+        let endpoint = command?["watchEndpoint"] as? [String: Any]
+        let startAt = (endpoint?["startTimeSeconds"] as? Int).flatMap { $0 > 0 ? TimeInterval($0) : nil }
 
         return Video(
             id: videoID,
@@ -348,14 +366,20 @@ final class ChannelVideosFallbackService: Sendable {
             channelName: channelName,
             channelThumbnailURL: nil,
             thumbnailURL: thumb,
-            duration: parseDuration(durationText),
+            duration: duration,
             viewCount: Mappers.parseAbbreviatedCount(viewsText),
             publishedAt: nil,
             publishedRelative: publishedRel,
             descriptionSnippet: nil,
             isLive: durationText == nil,
-            isShort: false
+            isShort: false,
+            thumbnailWatchPosition: startAt ?? watchPosition(percent: watchedPercent, duration: duration)
         )
+    }
+
+    private static func watchPosition(percent: Double?, duration: TimeInterval?) -> TimeInterval? {
+        guard let percent, percent.isFinite, percent > 0, let duration, duration > 0 else { return nil }
+        return duration * (min(percent, 100) / 100)
     }
 
     /// "1:23" → 83, "1:02:03" → 3723. Returns nil for live / unparseable.

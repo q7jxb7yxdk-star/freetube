@@ -52,6 +52,7 @@ struct MusicHomeScreen: View {
                 .refreshable { await load() }
             }
         }
+        .frame(maxHeight: .infinity, alignment: .top)
         .task(id: LoadKey(restricted: restrictedSearchMode, auth: AuthState.shared.status, retry: retry)) {
             if restrictedSearchMode {
                 request = UUID()

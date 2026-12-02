@@ -16,15 +16,20 @@ struct ThumbnailWatchProgress: View {
 
     init(video: Video?, historyPosition: TimeInterval = 0) {
         self.init(id: video?.isLive == false ? video?.id : nil,
-                  historyPosition: historyPosition, duration: video?.duration)
+                  historyPosition: historyPosition > 0 ? historyPosition : video?.thumbnailWatchPosition ?? 0,
+                  duration: video?.duration)
     }
 
     private var fraction: Double {
         guard let id else { return 0 }
-        if let saved = player.thumbnailProgress(for: id) { return saved }
-        guard let duration, duration.isFinite, duration > 0,
-              historyPosition.isFinite, historyPosition > 0 else { return 0 }
-        return min(historyPosition / duration, 1)
+        if let saved = player.thumbnailProgress(for: id), saved.isFinite, saved > 0 {
+            return min(saved, 1)
+        }
+        if let duration, duration.isFinite, duration > 0,
+           historyPosition.isFinite, historyPosition > 0 {
+            return min(historyPosition / duration, 1)
+        }
+        return AccountThumbnailProgress.shared.fraction(for: id) ?? 0
     }
 
     var body: some View {

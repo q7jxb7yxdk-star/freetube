@@ -102,7 +102,8 @@ final class PlaylistService: PlaylistServicing {
                 publishedRelative: v.publishedRelative,
                 descriptionSnippet: v.descriptionSnippet,
                 isLive: v.isLive,
-                isShort: v.isShort
+                isShort: v.isShort,
+                thumbnailWatchPosition: v.thumbnailWatchPosition
             )
         }
         return PlaylistDetails(playlist: playlist, videos: videos, continuationToken: response.continuationToken)
