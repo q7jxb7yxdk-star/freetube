@@ -1,3 +1,4 @@
+import AVFoundation
 import OSLog
 import UIKit
 import VLCKit
@@ -30,7 +31,11 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         case enabled(preferredTrackID: String?)
     }
 
-    let drawable = UIView()
+    let drawable: UIView
+    var onPictureInPicturePlay: (() -> Void)?
+    var onPictureInPicturePause: (() -> Void)?
+    var onPictureInPictureSeek: ((TimeInterval, @escaping () -> Void) -> Void)?
+    var onPictureInPictureEnded: (() -> Void)?
     var onEvent: ((Event) -> Void)?
     private(set) var elapsed: TimeInterval = 0
     private(set) var duration: TimeInterval = 0
@@ -39,6 +44,8 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
     private(set) var startupFailureReason: String?
 
     var displayedVideoFrames: UInt64 { player.media?.statistics.displayedPictures ?? 0 }
+    var playbackPosition: TimeInterval { nativeElapsed ?? elapsed }
+    var isPictureInPictureActive: Bool { (drawable as? PictureInPictureView)?.isPictureInPictureActive == true }
 
     var selectedCodecs: (video: String?, audio: String?) {
         (selectedCodec(in: player.videoTracks), selectedCodec(in: player.audioTracks))
@@ -62,13 +69,20 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
     private var foregroundAudioSelection: ForegroundAudioSelection?
     private var isAwaitingForegroundPromotion: Bool
 
-    convenience init(url: URL, bufferedResume: Bool = false, foregroundPreparation: ForegroundPreparation? = nil) throws {
+    convenience init(
+        url: URL, bufferedResume: Bool = false, foregroundPreparation: ForegroundPreparation? = nil,
+        allowsPictureInPicture: Bool = false
+    ) throws {
         guard let media = VLCMedia(url: url) else { throw URLError(.unsupportedURL) }
         if bufferedResume, !url.isFileURL { media.addOption(":network-caching=2000") }
-        self.init(media: media, bufferedResume: bufferedResume, foregroundPreparation: foregroundPreparation)
+        self.init(media: media, bufferedResume: bufferedResume, foregroundPreparation: foregroundPreparation,
+                  allowsPictureInPicture: allowsPictureInPicture)
     }
 
-    convenience init(playlistData: Data, bufferedResume: Bool = false, foregroundPreparation: ForegroundPreparation? = nil) throws {
+    convenience init(
+        playlistData: Data, bufferedResume: Bool = false, foregroundPreparation: ForegroundPreparation? = nil,
+        allowsPictureInPicture: Bool = false
+    ) throws {
         let playlistURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("FreeTube-\(UUID().uuidString).m3u8")
         try playlistData.write(to: playlistURL, options: [.atomic, .completeFileProtection])
@@ -85,16 +99,18 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         }
         self.init(
             media: media, temporaryPlaylistURL: playlistURL, expectsVideo: expectsVideo,
-            bufferedResume: bufferedResume, foregroundPreparation: foregroundPreparation
+            bufferedResume: bufferedResume, foregroundPreparation: foregroundPreparation,
+            allowsPictureInPicture: allowsPictureInPicture
         )
     }
 
     private init(
         media: VLCMedia, temporaryPlaylistURL: URL? = nil, expectsVideo: Bool = false,
-        bufferedResume: Bool, foregroundPreparation: ForegroundPreparation?
+        bufferedResume: Bool, foregroundPreparation: ForegroundPreparation?, allowsPictureInPicture: Bool
     ) {
         self.temporaryPlaylistURL = temporaryPlaylistURL
         self.expectsVideo = expectsVideo
+        drawable = allowsPictureInPicture ? PictureInPictureView() : UIView()
         needsAudioRestore = bufferedResume
         isAwaitingForegroundPromotion = foregroundPreparation != nil
         if case .videoOnly = foregroundPreparation {
@@ -107,6 +123,7 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         player = VLCMediaPlayer(options: options)
         super.init()
 
+        (drawable as? PictureInPictureView)?.playback = self
         player.drawable = drawable
         player.timeChangeUpdateInterval = 0.25
         player.media = media
@@ -387,6 +404,7 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         guard state != .stopped else { return }
         state = .stopped
         isPlaying = false
+        (drawable as? PictureInPictureView)?.detach()
         player.delegate = nil
         player.audio?.isMuted = true
         player.stop()
@@ -514,11 +532,172 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         isPlaying = player.isPlaying
     }
 
-    private func publishUpdate() {
+    func publishUpdate() {
         guard state == .active, player.state == .playing || player.state == .paused else { return }
         if player.state == .playing, needsAudioRestore, !isHoldingForegroundPause { restorePlaybackAudioIfNeeded() }
         sample()
+        refreshPictureInPictureState()
         onEvent?(.update)
+    }
+
+    func refreshPictureInPictureState() {
+        (drawable as? PictureInPictureView)?.refreshPlaybackState()
+    }
+
+    // VLCKit prepares the drawable on the main queue and calls its media controls from AVKit.
+    private final class PictureInPictureView: UIView, @preconcurrency VLCPictureInPictureDrawable,
+        @preconcurrency VLCPictureInPictureMediaControlling {
+        weak var playback: VLCKitPlayback?
+        private weak var controller: VLCPictureInPictureWindowControlling?
+        private(set) var isPictureInPictureActive = false
+        private var diagnosticTask: Task<Void, Never>?
+        private var lastDecodeFailure: String?
+        private var lastPlaying = false
+        private var lastSeekable = false
+        private var lastDuration: Int64 = 0
+
+        func mediaController() -> VLCPictureInPictureMediaControlling { self }
+
+        func pictureInPictureReady() -> ((VLCPictureInPictureWindowControlling?) -> Void)? {
+            { [weak self] controller in
+                guard let self, let playback = self.playback, playback.state != .stopped else { return }
+                self.controller?.stateChangeEventHandler = nil
+                self.diagnosticTask?.cancel()
+                self.diagnosticTask = nil
+                self.stopObservingDecodeFailures()
+                self.controller = controller
+                if controller != nil, let displayLayer = self.sampleBufferDisplayLayer {
+                    NotificationCenter.default.addObserver(
+                        self, selector: #selector(self.displayLayerFailedToDecode(_:)),
+                        name: .AVSampleBufferDisplayLayerFailedToDecode, object: displayLayer
+                    )
+                }
+                controller?.stateChangeEventHandler = { [weak self] isStarted in
+                    self?.pictureInPictureDidChange(isStarted: isStarted)
+                }
+                controller?.invalidatePlaybackState()
+            }
+        }
+
+        @objc func canStartPictureInPictureAutomaticallyFromInline() -> Bool { true }
+
+        func play() {
+            guard let playback, playback.state == .active else { return }
+            playback.onPictureInPicturePlay?()
+        }
+
+        func pause() {
+            guard let playback, playback.state == .active else { return }
+            playback.onPictureInPicturePause?()
+        }
+
+        func seek(by offset: Int64, completion: @escaping () -> Void) {
+            guard let playback, playback.state == .active, let seek = playback.onPictureInPictureSeek else {
+                completion()
+                return
+            }
+            seek(playback.playbackPosition + TimeInterval(offset) / 1000, completion)
+        }
+
+        func mediaLength() -> Int64 { Int64(exactly: ((playback?.currentDuration ?? 0) * 1000).rounded()) ?? 0 }
+        func mediaTime() -> Int64 { Int64(exactly: ((playback?.playbackPosition ?? 0) * 1000).rounded()) ?? 0 }
+        func isMediaSeekable() -> Bool { playback?.player.isSeekable == true }
+
+        func isMediaPlaying() -> Bool {
+            // A preparing player may decode frames, but only the active player can enter PiP.
+            guard let playback, playback.state == .active, playback.onPictureInPicturePlay != nil,
+                  playback.displayedVideoFrames > 0 else { return false }
+            return playback.player.isPlaying
+        }
+
+        func refreshPlaybackState() {
+            guard let controller else { return }
+            let playing = isMediaPlaying()
+            let seekable = isMediaSeekable()
+            let duration = mediaLength()
+            guard playing != lastPlaying || seekable != lastSeekable || duration != lastDuration else { return }
+            lastPlaying = playing
+            lastSeekable = seekable
+            lastDuration = duration
+            controller.invalidatePlaybackState()
+        }
+
+        func detach() {
+            diagnosticTask?.cancel()
+            diagnosticTask = nil
+            stopObservingDecodeFailures()
+            controller?.stateChangeEventHandler = nil
+            if isPictureInPictureActive { controller?.stopPictureInPicture() }
+            isPictureInPictureActive = false
+            controller = nil
+        }
+
+        private var sampleBufferDisplayLayer: AVSampleBufferDisplayLayer? {
+            // VLCKit wraps its sample buffer view in a window view inside the drawable.
+            firstSampleBufferDisplayLayer(in: layer)
+        }
+
+        private func firstSampleBufferDisplayLayer(in layer: CALayer) -> AVSampleBufferDisplayLayer? {
+            if let displayLayer = layer as? AVSampleBufferDisplayLayer { return displayLayer }
+            for child in layer.sublayers ?? [] {
+                if let displayLayer = firstSampleBufferDisplayLayer(in: child) { return displayLayer }
+            }
+            return nil
+        }
+
+        private func stopObservingDecodeFailures() {
+            NotificationCenter.default.removeObserver(self, name: .AVSampleBufferDisplayLayerFailedToDecode, object: nil)
+            lastDecodeFailure = nil
+        }
+
+        @objc private nonisolated func displayLayerFailedToDecode(_ notification: Notification) {
+            guard let layer = notification.object as? AVSampleBufferDisplayLayer else { return }
+            let layerID = ObjectIdentifier(layer)
+            let error = notification.userInfo?[AVSampleBufferDisplayLayerFailedToDecodeNotificationErrorKey] as? NSError
+            let failure = error.map { "\($0.domain):\($0.code)" } ?? "unspecified"
+            Task { @MainActor [weak self] in
+                guard let self, self.controller != nil, let currentLayer = self.sampleBufferDisplayLayer,
+                      ObjectIdentifier(currentLayer) == layerID else { return }
+                self.lastDecodeFailure = failure
+            }
+        }
+
+        private func pictureInPictureDidChange(isStarted: Bool) {
+            isPictureInPictureActive = isStarted
+            diagnosticTask?.cancel()
+            diagnosticTask = nil
+            guard isStarted else {
+                playback?.onPictureInPictureEnded?()
+                return
+            }
+            let startedAt = ContinuousClock.now
+            logVideoOutput(sample: "started", since: startedAt)
+            diagnosticTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(3)) }
+                catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.logVideoOutput(sample: "follow-up", since: startedAt)
+                self.diagnosticTask = nil
+            }
+        }
+
+        private func logVideoOutput(sample: String, since startedAt: ContinuousClock.Instant) {
+            guard let playback, playback.state == .active, let media = playback.player.media else { return }
+            let stats = media.statistics
+            let hasDisplayLayer = sampleBufferDisplayLayer != nil
+            let decodeFailure = lastDecodeFailure ?? "noneObserved"
+            lastDecodeFailure = nil
+            let sampleAge = String(describing: ContinuousClock.now - startedAt)
+            let appState = UIApplication.shared.applicationState.rawValue
+            let position = playback.nativeElapsed ?? -1
+            playback.log.notice("""
+                PiP video \(sample, privacy: .public) after \(sampleAge, privacy: .public): \
+                appState=\(appState, privacy: .public) position=\(position, privacy: .public)s \
+                decoded=\(stats.decodedVideo, privacy: .public) displayed=\(stats.displayedPictures, privacy: .public) \
+                lost=\(stats.lostPictures, privacy: .public) displayLayerPresent=\(hasDisplayLayer, privacy: .public) \
+                decodeFailure=\(decodeFailure, privacy: .public)
+                """)
+        }
     }
 
     private var hasStartupPlaybackStopped: Bool {

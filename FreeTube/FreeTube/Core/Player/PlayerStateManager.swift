@@ -93,6 +93,8 @@ final class PlayerStateManager {
     private struct ForegroundVideoResume {
         let playback: VLCKitPlayback
         let position: TimeInterval
+        var automaticallyResumes = false
+        var needsManualRetry = false
         var replacement: VLCKitPlayback?
         var isReady = false
     }
@@ -195,6 +197,8 @@ final class PlayerStateManager {
     private var streamWasPaused = false
     private var streamResumeCheck: Task<Void, Never>?
     @ObservationIgnored private var isInBackground = false
+    @ObservationIgnored private weak var backgroundVideoPlayback: VLCKitPlayback?
+    @ObservationIgnored private var foregroundVideoCheck: Task<Void, Never>?
     @ObservationIgnored private var foregroundVideoResume: ForegroundVideoResume?
     @ObservationIgnored private var videoResumePreparation: Task<Void, Never>?
     private(set) var isWaitingForVideoResume = false
@@ -811,19 +815,41 @@ final class PlayerStateManager {
         isInBackground = true
         let previousResume = foregroundVideoResume
         cancelVideoResumePreparation()
-        if !isPlaying, let playback = vlcPlayback, playback.displayedVideoFrames > 0 {
-            let position = previousResume.flatMap { $0.playback === playback ? $0.position : nil } ?? playback.elapsed
-            foregroundVideoResume = ForegroundVideoResume(playback: playback, position: position)
-            playback.holdPausedForForegroundResume()
+        foregroundVideoCheck?.cancel()
+        foregroundVideoCheck = nil
+        if canRecoverForegroundVideo, let playback = vlcPlayback, playback.displayedVideoFrames > 0,
+           isPlaying || backgroundVideoPlayback === playback
+               || (previousResume?.playback === playback && previousResume?.automaticallyResumes == true) {
+            backgroundVideoPlayback = playback
+        } else {
+            backgroundVideoPlayback = nil
+            if !isPlaying, let playback = vlcPlayback, playback.displayedVideoFrames > 0 {
+                let savedResume = previousResume.flatMap { $0.playback === playback ? $0 : nil }
+                foregroundVideoResume = ForegroundVideoResume(
+                    playback: playback, position: savedResume?.position ?? playback.elapsed,
+                    needsManualRetry: savedResume?.needsManualRetry == true
+                )
+                playback.holdPausedForForegroundResume()
+            }
         }
         saveCurrentThumbnailProgress()
     }
 
     func didBecomeActive() {
         isInBackground = false
-        if let resume = foregroundVideoResume, vlcPlayback === resume.playback {
-            resume.playback.holdPausedForForegroundResume()
-            if !isPlaying { _ = prepareVideoAfterBackground() }
+        resumeVLCVideoAfterBackground()
+    }
+
+    private func resumeVLCVideoAfterBackground() {
+        guard !isInBackground, let playback = vlcPlayback, !playback.isPictureInPictureActive else { return }
+        if backgroundVideoPlayback === playback {
+            checkForegroundVideo(playback)
+            return
+        }
+        if foregroundVideoResume?.playback === playback {
+            playback.holdPausedForForegroundResume()
+            if isWaitingForVideoResume { play() }
+            else if !isPlaying { _ = prepareVideoAfterBackground() }
         }
     }
 
@@ -836,10 +862,35 @@ final class PlayerStateManager {
             return
         }
         if canRecoverStream, case .failed = loadState {
-            recoverStream(reason: "previous playback failed", requireBufferedVideo: requiresBufferedStreamRecovery)
+            recoverPlayback(reason: "previous playback failed", requireBufferedVideo: requiresBufferedStreamRecovery)
+            return
+        }
+        if case .failed = loadState, !isInBackground, canRecoverLocalVideo,
+           let source = currentVLCSource, let position = streamRecoveryPosition {
+            recoverPlayback(reason: "retrying downloaded video", from: position, requireBufferedVideo: true, localSource: source)
             return
         }
         guard loadState == .readyToPlay else { return }
+        if let resume = foregroundVideoResume, vlcPlayback === resume.playback {
+            if !isInBackground, resume.playback.isPictureInPictureActive {
+                isWaitingForVideoResume = true
+                return
+            }
+            if resume.needsManualRetry {
+                guard !isInBackground else { return }
+                if canRecoverStream {
+                    recoverPlayback(reason: "retrying foreground playback", from: resume.position, requireBufferedVideo: true)
+                    return
+                }
+                guard canRecoverLocalVideo else { return }
+                foregroundVideoResume?.needsManualRetry = false
+            }
+            if resume.automaticallyResumes, let url = currentVLCSource?.url, Self.streamURLHasExpired(url) {
+                discardForegroundVideoReplacement()
+                retainForegroundPositionForRetry()
+                return
+            }
+        }
         if prepareVideoAfterBackground() {
             isWaitingForVideoResume = true
             return
@@ -859,6 +910,9 @@ final class PlayerStateManager {
         if let vlcPlayback {
             resumeWatchHistorySyncIfNeeded(at: vlcPlayback.elapsed)
             vlcPlayback.play()
+            if isInBackground, canRecoverForegroundVideo, vlcPlayback.displayedVideoFrames > 0 {
+                backgroundVideoPlayback = vlcPlayback
+            }
         } else if !isAirPlayMode, let source = currentVLCSource, currentVideo?.isLive == false {
             guard !isChangingResolution else { return }
             beginResolutionChange { [weak self] in
@@ -876,7 +930,9 @@ final class PlayerStateManager {
     func pause(finalizingWatchHistory: Bool = true) {
         log.info("pause()")
         guard !isFinishingHandoff else { return }
+        cancelForegroundVideoCheck()
         cancelStreamResumeCheck()
+        foregroundVideoResume?.automaticallyResumes = false
         if videoResumePreparation != nil { cancelVideoResumePreparation(keepingPosition: true) }
         isWaitingForVideoResume = false
         if streamRecoveryTask != nil {
@@ -901,11 +957,17 @@ final class PlayerStateManager {
         (isPlaying || isWaitingForVideoResume) ? pause() : play()
     }
 
-    func seek(to seconds: TimeInterval) {
-        guard seconds.isFinite, !isFinishingHandoff, streamRecoveryTask == nil else { return }
+    func seek(to seconds: TimeInterval, completion: (() -> Void)? = nil) {
+        guard seconds.isFinite, !isFinishingHandoff, streamRecoveryTask == nil else {
+            completion?()
+            return
+        }
         let playback = vlcPlayback
         let item = player.currentItem
-        guard playback == nil ? item != nil : loadState == .readyToPlay else { return }
+        guard playback == nil ? item != nil : loadState == .readyToPlay else {
+            completion?()
+            return
+        }
         cancelVideoResumePreparation()
         let finishAfterSeek = finishWatchHistoryAfterSeek || !isPlaying
             || !(playback?.isPlaying ?? (player.timeControlStatus != .paused))
@@ -915,6 +977,7 @@ final class PlayerStateManager {
         flushWatchHistory(at: currentWatchHistoryTime, state: isPlaying ? .playing : .paused)
         log.info("seek(to: \(seconds, privacy: .public)s)")
         seekTask = Task { [weak self] in
+            defer { completion?() }
             guard let self, !Task.isCancelled else { return }
             let position: TimeInterval?
             if let playback, vlcPlayback === playback {
@@ -1083,6 +1146,7 @@ final class PlayerStateManager {
     // MARK: - Internals
 
     private func beginResolutionChange(_ operation: @escaping @MainActor () async -> Void) {
+        cancelForegroundVideoCheck()
         cancelStreamResumeCheck()
         cancelVideoResumePreparation()
         endPlaybackBoost()
@@ -1159,9 +1223,69 @@ final class PlayerStateManager {
             && !isChangingResolution && !isFinishingHandoff
     }
 
+    private var canRecoverLocalVideo: Bool {
+        currentVLCSource?.url.isFileURL == true && !isMusicPlayback && !isAirPlayMode
+            && !isChangingResolution && !isFinishingHandoff
+    }
+
+    private var canRecoverForegroundVideo: Bool { canRecoverStream || canRecoverLocalVideo }
+
     private var streamPosition: TimeInterval {
         if let time = currentWatchHistoryTime, time.isFinite, time >= 0 { return time }
         return elapsed
+    }
+
+    private func cancelForegroundVideoCheck() {
+        foregroundVideoCheck?.cancel()
+        foregroundVideoCheck = nil
+        backgroundVideoPlayback = nil
+    }
+
+    private func checkForegroundVideo(_ playback: VLCKitPlayback) {
+        guard foregroundVideoCheck == nil else { return }
+        foregroundVideoCheck = Task { [weak self, weak playback] in
+            guard let playback else { return }
+            let initialFrames = playback.displayedVideoFrames
+            let initialPosition = playback.playbackPosition
+            let deadline = ContinuousClock.now + .seconds(3)
+            repeat {
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+                guard let self, !Task.isCancelled else { return }
+                guard !self.isInBackground, self.vlcPlayback === playback, self.canRecoverForegroundVideo,
+                      self.loadState == .readyToPlay, self.streamRecoveryTask == nil else {
+                    self.cancelForegroundVideoCheck()
+                    return
+                }
+                if playback.isPictureInPictureActive {
+                    self.foregroundVideoCheck = nil
+                    return
+                }
+                if self.seekTask == nil, playback.displayedVideoFrames > initialFrames,
+                   abs(playback.playbackPosition - initialPosition) >= 0.05 {
+                    self.cancelForegroundVideoCheck()
+                    playback.publishUpdate()
+                    return
+                }
+            } while ContinuousClock.now < deadline
+
+            guard let self, !Task.isCancelled else { return }
+            self.cancelForegroundVideoCheck()
+            guard self.seekTask == nil else { return }
+            let position = playback.playbackPosition
+            self.log.notice("VLCKit foreground video stalled at \(position, privacy: .public)s")
+            self.cancelStreamResumeCheck()
+            playback.holdPausedForForegroundResume()
+            self.isPlaying = false
+            self.foregroundVideoResume = ForegroundVideoResume(
+                playback: playback, position: position, automaticallyResumes: true
+            )
+            if self.prepareVideoAfterBackground() {
+                self.isWaitingForVideoResume = true
+            } else {
+                self.retainForegroundPositionForRetry()
+            }
+        }
     }
 
     private func cancelStreamResumeCheck() {
@@ -1186,11 +1310,20 @@ final class PlayerStateManager {
         foregroundVideoResume?.isReady = false
     }
 
+    private func retainForegroundPositionForRetry() {
+        guard let position = foregroundVideoResume?.position else { return }
+        foregroundVideoResume?.automaticallyResumes = false
+        foregroundVideoResume?.needsManualRetry = true
+        isWaitingForVideoResume = false
+        log.notice("VLCKit foreground playback paused at \(position, privacy: .public)s; waiting for Play to retry")
+    }
+
     /// Returns true when Play must wait for the replacement to be ready at the paused position.
     private func prepareVideoAfterBackground() -> Bool {
         if videoResumePreparation != nil { return true }
         guard !isInBackground, !isPlaying, !isChangingResolution, streamRecoveryTask == nil, seekTask == nil,
               loadState == .readyToPlay, let resume = foregroundVideoResume, vlcPlayback === resume.playback,
+              !resume.playback.isPictureInPictureActive, !resume.needsManualRetry,
               let source = currentVLCSource else { return false }
         let position = resume.position
         if resume.isReady, let replacement = resume.replacement,
@@ -1212,8 +1345,10 @@ final class PlayerStateManager {
                 self.foregroundVideoResume?.isReady = true
                 self.log.info("VLCKit foreground video ready with audio disabled: expected position \(position, privacy: .public)s, verified position \(prepared.elapsed, privacy: .public)s")
                 if shouldPlay { self.play() }
+            } else if shouldPlay, resume.automaticallyResumes || source.url.isFileURL {
+                self.retainForegroundPositionForRetry()
             } else if shouldPlay, self.canRecoverStream {
-                self.recoverStream(reason: "could not buffer foreground video", from: position, requireBufferedVideo: true)
+                self.recoverPlayback(reason: "could not buffer foreground video", from: position, requireBufferedVideo: true)
             } else {
                 self.log.notice("VLCKit could not prepare a foreground video frame; keeping playback paused")
             }
@@ -1242,7 +1377,11 @@ final class PlayerStateManager {
             self.discardForegroundVideoReplacement()
             self.videoResumePreparation = nil
             self.isWaitingForVideoResume = false
-            self.log.notice("VLCKit could not verify moving video; keeping playback paused at \(resume.position, privacy: .public)s")
+            if resume.automaticallyResumes || source.url.isFileURL {
+                self.retainForegroundPositionForRetry()
+            } else {
+                self.log.notice("VLCKit could not verify moving video; keeping playback paused at \(resume.position, privacy: .public)s")
+            }
         }
     }
 
@@ -1277,7 +1416,7 @@ final class PlayerStateManager {
               canRecoverStream, streamRecoveryTask == nil else { return false }
         streamWasPaused = false
         if let url = currentVLCSource?.url, Self.streamURLHasExpired(url) {
-            recoverStream(
+            recoverPlayback(
                 reason: "stream URL expired", from: foregroundVideoResume?.position,
                 requireBufferedVideo: (vlcPlayback?.displayedVideoFrames ?? 0) > 0
             )
@@ -1305,7 +1444,7 @@ final class PlayerStateManager {
                 }
                 if ContinuousClock.now - lastProgress >= .seconds(15) {
                     self.streamResumeCheck = nil
-                    self.recoverStream(reason: "playback did not advance after resuming")
+                    self.recoverPlayback(reason: "playback did not advance after resuming")
                     return
                 }
             }
@@ -1328,11 +1467,19 @@ final class PlayerStateManager {
         return Date(timeIntervalSince1970: expiry)
     }
 
-    private func recoverStream(reason: String, from position: TimeInterval? = nil, requireBufferedVideo: Bool = false) {
-        guard canRecoverStream, streamRecoveryTask == nil, let videoID = currentVideo?.id else { return }
+    private func recoverPlayback(
+        reason: String, from position: TimeInterval? = nil, requireBufferedVideo: Bool = false,
+        localSource: VLCSource? = nil
+    ) {
+        guard localSource == nil ? canRecoverStream : canRecoverLocalVideo,
+              streamRecoveryTask == nil, let videoID = currentVideo?.id else { return }
         let time = position ?? streamRecoveryPosition ?? streamPosition
         let startAt = time.isFinite ? max(0, time) : 0
-        log.notice("Refreshing stream after resume: \(reason, privacy: .public)")
+        if localSource == nil {
+            log.notice("Refreshing stream after resume: \(reason, privacy: .public)")
+        } else {
+            log.notice("Reopening local video at \(startAt, privacy: .public)s: \(reason, privacy: .public)")
+        }
         cancelStreamResumeCheck()
         streamWasPaused = false
         cancelPendingSeek()
@@ -1354,7 +1501,12 @@ final class PlayerStateManager {
 
         streamRecoveryTask = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
-            let started = await self.startStreaming(videoID: videoID, startAt: startAt)
+            let started: Bool
+            if let localSource {
+                started = await self.startVLC(localSource, selection: self.selectedStreamResolution, startAt: startAt)
+            } else {
+                started = await self.startStreaming(videoID: videoID, startAt: startAt)
+            }
             guard !Task.isCancelled else { return }
             self.streamRecoveryTask = nil
             guard started else {
@@ -1363,7 +1515,7 @@ final class PlayerStateManager {
             }
             self.requiresBufferedStreamRecovery = false
             self.streamRecoveryPosition = nil
-            self.streamWasPaused = !self.resumeAfterStreamRecovery
+            self.streamWasPaused = localSource == nil && !self.resumeAfterStreamRecovery
             if self.resumeAfterStreamRecovery { self.startCurrentPlayback() }
         }
     }
@@ -1375,16 +1527,19 @@ final class PlayerStateManager {
         guard !Task.isCancelled, stagedVLCPlayback == nil else { return false }
         let preparingForegroundResume = foregroundPreparation != nil
         let requireBufferedVideo = preparingForegroundResume || requiresBufferedStreamRecovery
+        let allowsPictureInPicture = !isMusicPlayback
+            && (source.url.isFileURL || (!isFromURLFile && currentVideo?.isLive == false))
         let playback: VLCKitPlayback
         do {
             if let playlist = source.manifest {
                 playback = try VLCKitPlayback(
                     playlistData: playlist.data, bufferedResume: requireBufferedVideo,
-                    foregroundPreparation: foregroundPreparation
+                    foregroundPreparation: foregroundPreparation, allowsPictureInPicture: allowsPictureInPicture
                 )
             } else {
                 playback = try VLCKitPlayback(
-                    url: source.url, bufferedResume: requireBufferedVideo, foregroundPreparation: foregroundPreparation
+                    url: source.url, bufferedResume: requireBufferedVideo, foregroundPreparation: foregroundPreparation,
+                    allowsPictureInPicture: allowsPictureInPicture
                 )
             }
         } catch {
@@ -1465,6 +1620,29 @@ final class PlayerStateManager {
             guard let self, let playback else { return }
             self.handleVLCEvent(event, playback: playback)
         }
+        playback.onPictureInPicturePlay = { [weak self, weak playback] in
+            guard let self, let playback, self.vlcPlayback === playback else { return }
+            self.play()
+        }
+        playback.onPictureInPicturePause = { [weak self, weak playback] in
+            guard let self, let playback, self.vlcPlayback === playback else { return }
+            self.pause()
+        }
+        playback.onPictureInPictureSeek = { [weak self, weak playback] position, completion in
+            guard let self, let playback, self.vlcPlayback === playback else {
+                completion()
+                return
+            }
+            self.seek(to: position, completion: completion)
+        }
+        playback.onPictureInPictureEnded = { [weak self, weak playback] in
+            // Let AVKit finish its delegate callback before checking the old output.
+            Task { @MainActor in
+                guard let self, let playback, self.vlcPlayback === playback else { return }
+                self.resumeVLCVideoAfterBackground()
+            }
+        }
+        playback.refreshPictureInPictureState()
         selectedStreamResolution = selection
         playbackResolution = Self.resolution(of: playback.videoSize)
         loadState = .readyToPlay
@@ -1480,6 +1658,7 @@ final class PlayerStateManager {
     }
 
     private func stopVLCPlayback() {
+        cancelForegroundVideoCheck()
         cancelVideoResumePreparation()
         guard let playback = vlcPlayback else { return }
         cancelPendingSeek()
@@ -1520,16 +1699,19 @@ final class PlayerStateManager {
             updateNowPlaying()
             if preferences.autoplayNext, !isFromURLFile, !isChangingResolution { playNext() }
         case .failed:
-            if let resume = foregroundVideoResume, resume.playback === playback, canRecoverStream {
-                if isWaitingForVideoResume {
-                    recoverStream(reason: "VLCKit failed while preparing foreground resume", from: resume.position, requireBufferedVideo: true)
+            let wasReturningFromBackground = foregroundVideoCheck != nil || backgroundVideoPlayback === playback
+            if let resume = foregroundVideoResume, resume.playback === playback, canRecoverForegroundVideo {
+                if canRecoverStream, isWaitingForVideoResume, !resume.automaticallyResumes, !wasReturningFromBackground {
+                    recoverPlayback(reason: "VLCKit failed while preparing foreground resume", from: resume.position, requireBufferedVideo: true)
                     return
                 }
                 streamRecoveryPosition = resume.position
                 requiresBufferedStreamRecovery = true
-            }
-            if streamResumeCheck != nil, canRecoverStream {
-                recoverStream(reason: "VLCKit failed after resuming", from: playback.elapsed)
+            } else if wasReturningFromBackground, canRecoverForegroundVideo {
+                streamRecoveryPosition = canRecoverLocalVideo ? playback.elapsed : playback.playbackPosition
+                requiresBufferedStreamRecovery = true
+            } else if streamResumeCheck != nil, canRecoverStream {
+                recoverPlayback(reason: "VLCKit failed after resuming", from: playback.playbackPosition)
                 return
             }
             saveCurrentThumbnailProgress()
@@ -1833,7 +2015,7 @@ final class PlayerStateManager {
                     self.log.error("AVPlayerItem status: FAILED domain=\(details.domain, privacy: .public) code=\(details.code, privacy: .public)")
                     if self.vlcPlayback == nil, !isStreamCandidate || self.loadState == .readyToPlay {
                         if self.streamResumeCheck != nil, self.canRecoverStream {
-                            self.recoverStream(reason: "AVPlayer failed after resuming")
+                            self.recoverPlayback(reason: "AVPlayer failed after resuming")
                         } else {
                             if self.canRecoverStream { self.streamRecoveryPosition = self.streamPosition }
                             self.loadState = .failed(ErrorState(from: error).message)
