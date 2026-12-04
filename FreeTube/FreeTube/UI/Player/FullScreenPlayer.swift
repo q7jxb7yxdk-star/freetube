@@ -37,6 +37,7 @@ struct FullScreenPlayer: View {
     @State private var isEditingLandscapeSeek = false
     @State private var showsLandscapeMoreActions = false
     @State private var landscapeControlsActivityID = UUID()
+    @State private var windowAnchor = UIView()
     @GestureState private var isHoldingVideo = false
     /// Currently-pushed channel (nil = panel mode). When non-nil, the lower section swaps the
     /// metadata + comments/queue panel for a NavigationStack rooted at `ChannelScreen`. Keeping
@@ -117,6 +118,17 @@ struct FullScreenPlayer: View {
             }
             .statusBarHidden(isLandscape)
             .onChange(of: isLandscape) { showsLandscapeControls = false }
+            .onChange(of: player.playbackCompletionID) {
+                guard isLandscape, player.fullScreenPresented, popupDidOpen, scenePhase == .active,
+                      let windowScene = windowAnchor.window?.windowScene,
+                      windowScene.effectiveGeometry.interfaceOrientation.isLandscape else { return }
+                windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+            }
+        }
+        .background {
+            PlayerWindowAnchor(view: windowAnchor)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
         .preferredColorScheme(.dark)
         .onChange(of: player.fullScreenPresented) {
@@ -1383,6 +1395,13 @@ struct FullScreenPlayer: View {
             .filter { !$0.isEmpty }
             .joined(separator: " • ")
     }
+}
+
+private struct PlayerWindowAnchor: UIViewRepresentable {
+    let view: UIView
+
+    func makeUIView(context: Context) -> UIView { view }
+    func updateUIView(_ uiView: UIView, context: Context) {}
 }
 
 private struct PlayerMoreActionsButton: UIViewRepresentable {

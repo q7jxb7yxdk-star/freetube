@@ -51,6 +51,8 @@ Video-on-demand and high-quality live playback compare concurrent lookups. A fiv
 
 Music uses AVFoundation for saved audio first, then guest TVHTML5 AAC candidates and default/visionOS yt-dlp probes. The music queue owns track selection, shuffled order and repeat separately from the video queue. Video recommendations can populate Up Next after playback starts. Eligible video playback samples positions for local resume and optional watch reporting independently of stream resolution.
 
+`PlayerStateManager` publishes a completion event when VLCKit or AVPlayer reaches the end of the current item. While the expanded player is open in an active landscape window, `FullScreenPlayer` requests portrait orientation for that window scene through UIKit. The request leaves the player open and queue advancement follows its existing rules. Portrait playback leaves the orientation unchanged. Rotation after playback still needs device verification.
+
 ### Downloads and link extraction
 
 - **YouTube video download.** `DownloadManager.ensureDownloaded` reuses a completed file or joins an in-flight task for the same video ID. It probes through `YtDlpInfoService`, selects eligible direct HTTPS tracks by preference, and transfers video and audio in separate stages. Range requests validate HTTP 206, `Content-Range`, and byte counts. Temporary ranges are appended in order before serialized FFmpeg muxing. The manager checks output size, publishes completion, attaches metadata, and requests a rescan and cache-budget enforcement.

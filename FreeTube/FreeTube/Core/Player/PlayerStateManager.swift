@@ -122,6 +122,7 @@ final class PlayerStateManager {
     private(set) var currentArtwork: UIImage?
     private(set) var loadState: LoadState = .idle
     private(set) var isPlaying: Bool = false
+    private(set) var playbackCompletionID = UUID()
     private(set) var elapsed: TimeInterval = 0
     private(set) var duration: TimeInterval = 0
     private(set) var playbackSpeed: Float
@@ -1696,6 +1697,7 @@ final class PlayerStateManager {
             shouldRecordWatchHistory = !isFromURLFile
             isPlaying = false
             elapsed = playback.duration
+            playbackCompletionID = UUID()
             updateNowPlaying()
             if preferences.autoplayNext, !isFromURLFile, !isChangingResolution { playNext() }
         case .failed:
@@ -2812,6 +2814,7 @@ final class PlayerStateManager {
                 self.endWatchHistory(at: item.currentTime().seconds)
                 self.shouldRecordWatchHistory = !self.isFromURLFile && !self.isMusicPlayback
                 self.isPlaying = false
+                self.playbackCompletionID = UUID()
                 if self.isMusicPlayback {
                     if self.hasNextMusicTrack {
                         self.playNext()
