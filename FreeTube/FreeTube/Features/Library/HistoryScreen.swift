@@ -34,18 +34,18 @@ struct HistoryScreen: View {
 
     @ViewBuilder
     private var youtubeHistory: some View {
-        ForEach(Array(model.items.enumerated()), id: \.element.video.id) { index, item in
+        ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
+            let removeFromHistory: () -> Void = { Task { await model.remove(item) } }
             VideoRow(
                 video: item.video,
                 onTap: { player.load(item.video, startAt: item.startAt) },
                 showsMoreMenu: true,
-                historyPosition: item.startAt
+                historyPosition: item.startAt,
+                onRemoveFromHistory: removeFromHistory
             )
                 .disabled(model.isLoading)
                 .swipeActions {
-                    Button(role: .destructive) {
-                        Task { await model.remove(item.video) }
-                    } label: {
+                    Button(role: .destructive, action: removeFromHistory) {
                         Label("Remove", systemImage: "trash")
                     }
                 }

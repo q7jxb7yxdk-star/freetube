@@ -1,0 +1,28 @@
+{
+  "name": "freetube-distribution-portal",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "scripts": {
+    "dev": "wrangler pages dev public --ip 127.0.0.1 --port 8788",
+    "db:local": "wrangler d1 migrations apply freetube-distribution-db --local",
+    "types": "wrangler types --include-runtime false",
+    "check": "npm run types && tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.*",
+    "test:integration": "node --test --test-concurrency=1 tests/*.integration.mjs"
+  },
+  "dependencies": {
+    "asn1js": "3.0.10",
+    "jose": "6.2.15",
+    "pkijs": "3.4.0",
+    "saxes": "6.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261202.1",
+    "typescript": "6.0.3",
+    "wrangler": "4.122.0"
+  }
+}

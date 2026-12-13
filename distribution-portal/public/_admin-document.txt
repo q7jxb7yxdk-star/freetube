@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>FreeTube · Admin</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/admin.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" id="public-home" href="/"><img src="/icon.svg" alt=""><span>FreeTube</span></a>
+    <button class="language" id="language" type="button" aria-label="Change language">EN</button>
+  </header>
+  <main class="page admin-page">
+    <h1 data-i18n="title">管理控制台</h1>
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+    <details class="card compact" id="local-auth" hidden>
+      <summary data-i18n="tokenTitle">本機開發驗證</summary>
+      <p data-i18n="tokenHelp">輸入本機開發 Token。重新載入此頁後需重新輸入。</p>
+      <form id="token-form" class="inline">
+        <label class="sr-only" for="token">Token</label>
+        <input type="password" id="token" autocomplete="off" placeholder="Bearer token">
+        <button class="secondary" data-i18n="apply">套用</button>
+      </form>
+    </details>
+    <section id="dashboard" class="card" hidden>
+      <h2 data-i18n="overview">概覽</h2>
+      <dl id="metrics" class="metrics"></dl>
+      <h3 data-i18n="recent">最近登記</h3>
+      <ul id="recent" class="recent"></ul>
+    </section>
+    <div id="management" hidden>
+      <section class="card">
+        <div class="section-heading">
+          <div>
+            <h2 data-i18n="inviteTitle">建立邀請碼</h2>
+            <p data-i18n="inviteBody">邀請連結限一次使用，48 小時內有效。</p>
+          </div>
+          <button id="create-invite" class="primary" type="button" data-i18n="create">建立邀請碼</button>
+        </div>
+        <div id="invite-result" class="result" hidden>
+          <label for="invite-link" data-i18n="inviteLink">邀請連結</label>
+          <div class="inline">
+            <input id="invite-link" readonly>
+            <button id="copy-link" class="secondary" type="button" data-i18n="copy">複製</button>
+          </div>
+        </div>
+      </section>
+      <section class="card">
+        <div class="section-heading">
+          <div>
+            <h2 data-i18n="devices">裝置</h2>
+            <p data-i18n="deviceHelp">在 Apple Developer 完成登記後，才標記 Apple 已登記。</p>
+          </div>
+          <div class="record-actions">
+            <button id="export" class="secondary" type="button" data-i18n="export">匯出待登記裝置</button>
+            <a class="secondary" href="https://developer.apple.com/account/resources/devices/list" target="_blank" rel="noopener noreferrer">Apple Developer</a>
+          </div>
+        </div>
+        <label for="device-search" data-i18n="search">搜尋裝置</label>
+        <input id="device-search" type="search" autocomplete="off">
+        <div id="devices" class="records"></div>
+        <button id="prune" class="secondary" type="button" data-i18n="prune">清理過期資料</button>
+      </section>
+      <section class="card">
+        <h2 data-i18n="releases">版本</h2>
+        <p data-i18n="releaseHelp">用發行 CLI 上載已簽署的 IPA。在此編輯備註、發佈、取消發佈及刪除版本。</p>
+        <div id="releases" class="records"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

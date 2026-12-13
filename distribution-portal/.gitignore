@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+worker-configuration.d.ts
+.env*
+!.env.example
+.dev.vars*
+*.ipa
+*.mobileprovision
+*.mobileconfig
+*.deviceids

@@ -1,0 +1,27 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "freetube-distribution",
+  "pages_build_output_dir": "./public",
+  "compatibility_date": "2026-08-18",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "freetube-distribution-db",
+    "database_id": "6b01ec47-2167-41ec-aa54-797e5b6b59c6",
+    "migrations_dir": "migrations"
+  }],
+  "r2_buckets": [{
+    "binding": "IPA",
+    "bucket_name": "freetube-distribution-ipa"
+  }],
+  "vars": {
+    "PUBLIC_ORIGIN": "https://freetube-distribution.pages.dev",
+    "EXPECTED_BUNDLE_ID": "com.sunny.freetube",
+    "EXPECTED_TEAM_ID": "",
+    "ACCESS_ISSUER": "",
+    "ACCESS_AUDIENCE": "",
+    "ACCESS_ADMIN_EMAILS": "",
+    "ACCESS_PUBLISHER_SUBJECT": "",
+    "ADMIN_ORIGIN": ""
+  }
+}

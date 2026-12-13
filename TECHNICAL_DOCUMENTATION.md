@@ -7,11 +7,10 @@ FreeTube is a SwiftUI iPhone and iPad client that talks directly to YouTube, You
 | Status | Meaning and evidence |
 |---|---|
 | **Implemented** | Source is present and connected to a normal runtime entry point. Examples include video streaming, saved media playback, and account thumbnail progress. |
-| **Test-covered** | A corresponding automated test exists. No automated test target or suite was found in this checkout. The DEBUG JavaScriptCore smoke check is described under [Testing](#testing). |
-| **Verified in this task** | Local script syntax, project and resource metadata, Markdown, relative links, and Git scope checks passed. |
+| **Test-covered** | A corresponding automated test exists. The iOS app has no identified automated test target. The DEBUG JavaScriptCore smoke check and separate portal tests are described under [Testing](#testing). |
 | **Externally unverified** | Live provider access, login, history writes, package and artifact availability, device playback, background behavior, signing, and distribution require external verification. |
 | **Experimental / Inactive** | Source exists outside the normal usage path. Examples include `PlaybackResolver`, `StreamURLCache`, and the standalone `SubscriptionsScreen`. |
-| **Planned / Not implemented** | A feature has only a proposed extension or stub. Account history removal and the subscription video feed fall into this category. |
+| **Planned / Not implemented** | A feature has only a proposed extension or stub. The standalone subscription video feed's fetch path is an example. |
 
 ## Architecture
 
@@ -32,6 +31,7 @@ Observable feature view models hold view-facing loading, result, continuation, a
 | [Core/Persistence](FreeTube/FreeTube/Core/Persistence) | SwiftData schema and writer, media file discovery, file metadata, and download cache maintenance. |
 | [Core/Python](FreeTube/FreeTube/Core/Python) and [Core/JavaScript](FreeTube/FreeTube/Core/JavaScript) | CPython initialization, PythonKit interop, JavaScriptCore bridge, and bundled extractor solver resources. |
 | [Features](FreeTube/FreeTube/Features) and [UI](FreeTube/FreeTube/UI) | Feature screens and view models, player surfaces, cards, rows, and shared interaction controls. |
+| [distribution-portal](distribution-portal/README.md) | Separate Cloudflare Pages project for device registration and Ad Hoc app distribution. |
 
 ## Data flow
 
@@ -40,8 +40,10 @@ Observable feature view models hold view-facing loading, result, continuation, a
 - **Home and search.** `HomeScreen` owns the Search tab. `HomeService` first requests the provider home feed and can run five category queries concurrently as a live fallback. `SearchViewModel` debounces YouTube autocomplete by 250 ms, handles separate result modes, and loads YouTube continuation pages. Recent queries are stored in SwiftData and de-duplicated by exact query. Restricted mode selects the restricted initial YouTube request and suppresses Music browse and search. Subsequent YouTube pages use the generic provider continuation.
 - **Music.** `MusicSearchService` uses a guest YouTube Music request. `MusicHomeService` can first try the signed-in session and then use guest requests. Its parser maps supported shelves and collections into view models. Browse limits pagination and can try a supplemental Hong Kong locale. Results and supported collection types depend on the provider payload.
 - **Channel and playlists.** `ChannelService` resolves Videos, Shorts, Live, and Playlists concurrently after the base channel request. A per-service actor retains provider continuation state. An empty Videos result can trigger `ChannelVideosFallbackService`, which decodes legacy video renderers and lockup view models from a separate browse request and tracks its own cursor. Playlist services map metadata, rows, continuation and editing responses. Channel or playlist image and progress fields remain optional when the provider omits them.
+- **Watch Later.** `PlaylistScreen` adds row actions for the signed-in user's `WL` playlist. `PlaylistService` maps YouTube's playlist-entry IDs from the initial and continuation responses. `PlaylistViewModel` uses these IDs for adjacent moves and reloads the loaded range with fresh continuation tokens after a successful move or removal. Playback started from the list uses the order shown. Download and link sharing use the shared download action and system share sheet.
 - **Login and account.** `LoginWebView` uses a nonpersistent WebKit store. `LoginCoordinator` captures the required cookie set after navigation back to YouTube. `CookieStore` prefers the YouTube-scoped copy of duplicate cookie names and serializes the set for Keychain and client injection. `SessionManager` restores and clears it on bootstrap and sign-out. Library loads account data and subscribed channels. Comments and supported video actions are reachable from player UI.
 - **History.** Local watch positions support resume. The Library History screen displays account rows and has a signed-out prompt. Player resume can look through up to two account history pages with a three-second deadline. Thumbnail overlays prioritize player/local progress, then explicit history row progress, then account progress by video ID. `AccountThumbnailProgress` limits refresh to two pages, allows one request at a time, cools down for five minutes after success or one minute after failure, and resets on session changes. Eligible signed-in playback can report watch time if the Settings toggle is enabled.
+- **History removal.** `HistoryService` maps YouTube's per-entry removal tokens for videos and Shorts on both initial and continuation pages. The row menu and swipe action share the same removal path. `HistoryViewModel` waits for YouTube to confirm the request before removing the entry and filters it out of stale pages. A missing token or rejected request keeps the entry visible and shows an error. Downloads and locally stored resume positions are independent of account history removal.
 
 ### Video and music playback
 
@@ -132,7 +134,7 @@ OSLog categories capture service and playback diagnostics. Optional file logging
 
 ## Testing
 
-**Test-covered.** There is no identified XCTest or Swift Testing target, checked-in suite, fixture harness, or CI workflow. In a Debug build, `AppEnvironment.runJavaScriptCoreSmokeTest()` runs four startup cases covering arithmetic, an IIFE, array and bitwise operations, and exception capture. It reports outcomes through OSLog and requires running the app. It was not run during this documentation task.
+The iOS app has no identified XCTest or Swift Testing target. In a Debug build, `AppEnvironment.runJavaScriptCoreSmokeTest()` runs four startup cases covering arithmetic, an IIFE, array and bitwise operations, and exception capture. It reports outcomes through OSLog and requires running the app. The separate portal has local unit and integration tests. See the [portal development guide](distribution-portal/README.md#本機開發).
 
 **Development commands.** From the checkout root:
 
@@ -144,11 +146,11 @@ python3 FreeTube/Scripts/update-dependencies.py --check
 
 The dependency check requires network access and can report GitHub rate-limit guidance. The separate `--apply` mode can write pins, invoke Xcode package resolution, and refresh the bundled yt-dlp release. `--vlckit-sha <full-commit-sha>` requests a specific VLCKit revision with `--apply`. The `--update-pythonkit` mode handles the reviewed v0.5.1-to-v1.0 upgrade, and this checkout already records v1.0. `translate_catalog.py` is a catalog writer. The catalog includes English, Spanish, Russian, French, German, and some Traditional Chinese translations. Translation coverage and shipping locales were not runtime-verified.
 
-**Verified in this task.** Bash syntax for both scripts, Python AST parsing, JSON decoding for lockfiles and metadata, plist and Xcode project parsing, shared scheme and workspace XML parsing, Markdown link and fence checks, and Git whitespace and scope checks passed. No Xcode build, automated app test, or Debug smoke run was executed. Build and runtime verification remain manual.
+Signed-in changes to Watch Later and History require manual verification against YouTube. Check Watch Later order after reopening the playlist and exercise both History removal entry points with videos and Shorts.
 
 ## Known limitations and technical debt
 
-- `PlaybackResolver`, `StreamURLCache`, the standalone `ContentView`, `AccountScreen`, `VideoDetailScreen`, and standalone subscription video feed have no observed normal runtime call site. Related active functions such as comments and subscribed-channel browsing live elsewhere. `HistoryService.remove` is a stub despite the History screen's swipe action.
+- `PlaybackResolver`, `StreamURLCache`, the standalone `ContentView`, `AccountScreen`, `VideoDetailScreen`, and standalone subscription video feed have no observed normal runtime call site. Related active functions such as comments and subscribed-channel browsing live elsewhere.
 - Provider parsing is sensitive to renderer changes and partial responses. Proof-of-Origin requirements, signature changes, region restrictions, service rate limits, expired signed URLs, and account expiry can prevent playback or downloads. A successful probe does not guarantee media transfer or decode.
 - The legacy Downloads migration discards individual move errors before attempting to remove the old folder. A destination collision can therefore discard the legacy copy. No automated migration test was found.
 - Apple-platform runtime behavior remains externally unverified, including AirPlay, PiP, background audio, app relaunch during transfers, and Designed for iPad on Mac. The repo contains no separate macOS target, CarPlay implementation, or Google Cast integration.
@@ -166,5 +168,5 @@ The dependency check requires network access and can report GitHub rate-limit gu
 These are recommended extension points and are **not implemented** as part of this documentation task.
 
 - Add parser fixtures and offline tests for provider decoding, player candidate ranking, range validation, and storage migration. Keep fixture inputs free of account data and use service boundaries to inject them.
-- Complete or retire the history removal and subscription-feed pathways. Any implementation belongs in the existing account service layer with explicit session checks and an observable failure state.
+- Complete or retire the standalone subscription-feed pathway.
 - If persistent transfer recovery is added, define a durable job model and reattach it through `BackgroundDownloadCoordinator`. Keep media validation, staged output, and UI state transitions in their current ownership boundaries.

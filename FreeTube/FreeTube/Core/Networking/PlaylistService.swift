@@ -18,7 +18,15 @@ protocol PlaylistServicing: Sendable {
     func removeVideo(byID videoID: String, from playlistID: String) async throws
     func create(title: String, isPrivate: Bool, seedVideoID: String?) async throws -> Playlist
     func delete(playlistID: String) async throws
-    func move(playlistVideoID: String, in playlistID: String, toIndex: Int) async throws
+    func move(playlistVideoID: String, after predecessorID: String, in playlistID: String) async throws
+}
+
+private enum PlaylistEditError: LocalizedError {
+    case rejected
+
+    var errorDescription: String? {
+        String(localized: "YouTube couldn’t update Watch later.")
+    }
 }
 
 /// Wraps:
@@ -66,7 +74,12 @@ final class PlaylistService: PlaylistServicing {
         }
         let videos = response.results.map(Mappers.video(from:))
         let placeholder = Playlist(id: "", title: "", channelID: nil, channelName: nil, thumbnailURL: nil, videoCount: nil, descriptionText: nil, isOwnedByUser: false)
-        return PlaylistDetails(playlist: placeholder, videos: videos, continuationToken: response.continuationToken)
+        return PlaylistDetails(
+            playlist: placeholder,
+            videos: videos,
+            continuationToken: response.continuationToken,
+            playlistVideoIDs: response.videoIdsInPlaylist
+        )
     }
 
     private func mapDetails(response: PlaylistInfosResponse, fallbackID: String) -> PlaylistDetails {
@@ -106,7 +119,12 @@ final class PlaylistService: PlaylistServicing {
                 thumbnailWatchPosition: v.thumbnailWatchPosition
             )
         }
-        return PlaylistDetails(playlist: playlist, videos: videos, continuationToken: response.continuationToken)
+        return PlaylistDetails(
+            playlist: playlist,
+            videos: videos,
+            continuationToken: response.continuationToken,
+            playlistVideoIDs: response.videoIdsInPlaylist ?? []
+        )
     }
 
     private func parseInteger(_ raw: String?) -> Int? {
@@ -170,7 +188,11 @@ final class PlaylistService: PlaylistServicing {
     }
 
     func removeVideo(byID videoID: String, from playlistID: String) async throws {
-        throw YouTubeServiceError.notAuthenticated
+        try await editWatchLater(
+            RemoveVideoByIdFromPlaylistResponse.self,
+            playlistID: playlistID,
+            data: [.movingVideoId: videoID]
+        )
     }
 
     /// Creates a new playlist with `title`, optionally seeding it with one initial video.
@@ -215,7 +237,30 @@ final class PlaylistService: PlaylistServicing {
         throw YouTubeServiceError.notAuthenticated
     }
 
-    func move(playlistVideoID: String, in playlistID: String, toIndex: Int) async throws {
-        throw YouTubeServiceError.notAuthenticated
+    func move(playlistVideoID: String, after predecessorID: String, in playlistID: String) async throws {
+        try await editWatchLater(
+            MoveVideoInPlaylistResponse.self,
+            playlistID: playlistID,
+            data: [.movingVideoId: playlistVideoID, .videoBeforeId: predecessorID]
+        )
+    }
+
+    private func editWatchLater<Response: SimpleActionAuthenticatedResponse>(
+        _ responseType: Response.Type,
+        playlistID: String,
+        data: [HeadersList.AddQueryInfo.ContentTypes: String]
+    ) async throws {
+        guard playlistID == "VLWL" || playlistID == "WL", !client.cookies.isEmpty else {
+            throw YouTubeServiceError.notAuthenticated
+        }
+        var requestData = data
+        requestData[.browseId] = "WL"
+        let response: Response
+        do {
+            response = try await responseType.sendThrowingRequest(youtubeModel: client.model, data: requestData)
+        } catch {
+            throw YouTubeServiceError.network(error)
+        }
+        guard response.success else { throw PlaylistEditError.rejected }
     }
 }

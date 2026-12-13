@@ -8,9 +8,7 @@ import Kingfisher
 ///   3. Glass-pill action toolbar — Play all / Shuffle all / Download all + More menu
 ///   4. List of videos
 ///
-/// Edit mode + the swipe-to-delete / drag-to-reorder handlers were removed: most playlists
-/// shown here belong to other YouTube users, so the buttons would always fail. We'll wire them
-/// back behind a `playlist.isOwnedByUser` check when authenticated playlists ship.
+/// Watch Later exposes playlist edits through each video's menu.
 @available(iOS 17.0, *)
 struct PlaylistScreen: View {
     private let showsVideoMoreMenu: Bool
@@ -61,6 +59,14 @@ struct PlaylistScreen: View {
 
                     // Full-bleed divider — no horizontal padding so the line spans edge to edge.
                     Divider()
+
+                    if model.needsReloadAfterEdit {
+                        Button("Reload Watch later") {
+                            Task { await model.load() }
+                        }
+                        .disabled(model.isLoading || model.isEditing)
+                        .padding()
+                    }
 
                     videosList(details.videos)
                         .padding(.vertical)
@@ -362,15 +368,21 @@ struct PlaylistScreen: View {
     private func videosList(_ videos: [Video]) -> some View {
         LazyVStack(spacing: 0) {
             ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
-                VideoRow(
-                    video: video,
-                    onTap: {
-                        // Keep the playback queue in the playlist's order.
-                        player.queue.replace(with: videos)
-                        player.load(video)
-                    },
-                    showsMoreMenu: showsVideoMoreMenu
-                )
+                HStack(spacing: 0) {
+                    VideoRow(
+                        video: video,
+                        onTap: {
+                            // Keep the playback queue in the playlist's order.
+                            player.queue.replace(with: videos)
+                            player.load(video)
+                        },
+                        showsMoreMenu: showsVideoMoreMenu && !model.isWatchLater
+                    )
+
+                    if model.isWatchLater {
+                        watchLaterMenu(for: video, at: index)
+                    }
+                }
                 .padding(.horizontal)
                 .padding(.vertical, 6)
                 .onAppear {
@@ -396,6 +408,46 @@ struct PlaylistScreen: View {
                 }
             }
         }
+    }
+
+    private func watchLaterMenu(for video: Video, at index: Int) -> some View {
+        Menu {
+            Button {
+                Task { await model.move(video, at: index, in: .up) }
+            } label: {
+                Label("Move up", systemImage: "arrow.up")
+            }
+            .disabled(!model.canMove(at: index, in: .up))
+
+            Button {
+                Task { await model.move(video, at: index, in: .down) }
+            } label: {
+                Label("Move down", systemImage: "arrow.down")
+            }
+            .disabled(!model.canMove(at: index, in: .down))
+
+            VideoDownloadMenuButton(video: video) { model.errorState = $0 }
+
+            if let url = URL(string: "https://www.youtube.com/watch?v=\(video.id)") {
+                ShareLink(item: url) {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                }
+            }
+
+            Button(role: .destructive) {
+                Task { await model.remove(video) }
+            } label: {
+                Label("Remove from Watch later", systemImage: "trash")
+            }
+            .disabled(!model.canEdit)
+        } label: {
+            Label("More actions", systemImage: "ellipsis")
+                .labelStyle(.iconOnly)
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Actions

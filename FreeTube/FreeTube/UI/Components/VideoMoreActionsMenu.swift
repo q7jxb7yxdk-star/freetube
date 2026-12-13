@@ -18,6 +18,7 @@ import OSLog
 @available(iOS 17.0, *)
 struct VideoMoreActionsMenu: View {
     let video: Video
+    var onRemoveFromHistory: (() -> Void)? = nil
 
     @Environment(\.modelContext) private var modelContext
     @Query private var favorites: [FavoriteVideo]
@@ -106,6 +107,12 @@ struct VideoMoreActionsMenu: View {
                 DownloadManager.shared.deleteDownloaded(videoID: video.id, context: modelContext)
             } label: {
                 Label("Remove downloaded file", systemImage: "trash")
+            }
+        }
+        if let onRemoveFromHistory {
+            Divider()
+            Button(role: .destructive, action: onRemoveFromHistory) {
+                Label("Remove from watch history", systemImage: "trash")
             }
         }
     }

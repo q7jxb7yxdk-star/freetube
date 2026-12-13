@@ -8,6 +8,7 @@ FreeTube is a native SwiftUI client for browsing and playing YouTube videos and 
 - **Implemented** — Play local files or supported streams through a shared mini-player and expanded player. Playback supports queues, resume positions, and route-dependent controls. Music has its own queue, shuffle, repeat, local playlists, and offline audio.
 - **Implemented, device behavior unverified** — When playback finishes in landscape full screen, the expanded player requests a return to portrait and stays open. Playback that finishes in portrait stays in portrait.
 - **Implemented, optional sign-in** — Sign in from Library to access account history, playlists, liked videos, Watch Later, subscribed channels, and supported engagement actions. A Google Cloud API key is unnecessary.
+- **Implemented, optional sign-in** — In **Watch later**, use a video's **•••** menu to move it up or down, remove it from the playlist, download it, or share its YouTube link. In **Watch history**, use **••• → Remove from watch history** or swipe left to remove an entry from your YouTube history.
 - **Implemented** — Save eligible YouTube videos and music tracks for offline use. The Link tab probes a pasted URL, presents detected formats, and can transfer or convert eligible audio and video.
 - **Externally unverified** — Live provider responses, account actions, media availability, AirPlay, Picture in Picture, and background behavior depend on the service, content, and device. See the [technical documentation](TECHNICAL_DOCUMENTATION.md) for the status of inactive and unfinished paths.
 
@@ -57,6 +58,7 @@ xcodebuild -project FreeTube/FreeTube.xcodeproj -scheme FreeTube -configuration 
 | [FreeTube/FreeTube](FreeTube/FreeTube) | SwiftUI entry point, feature screens, shared UI, core services, and resources. |
 | [FreeTube/Scripts](FreeTube/Scripts) | Prepare and embed the Python runtime, check dependency versions, and update bundled yt-dlp. |
 | [FreeTube/Vendor](FreeTube/Vendor) | Local packages, artifact provenance, and the yt-dlp pin. |
+| [distribution-portal](distribution-portal/README.md) | Separate portal for device registration and Ad Hoc app distribution. |
 
 ## Development
 
@@ -69,13 +71,14 @@ python3 FreeTube/Scripts/update-dependencies.py --check
 
 For an intentional bundled yt-dlp update, build the **Update Built-in yt-dlp** scheme in Xcode. It updates the pin and local archive after checking the release checksum. **Settings → yt-dlp → Update now** checks for an installed-app update through a separate runtime path. See [maintenance commands and validation](TECHNICAL_DOCUMENTATION.md#testing).
 
-**Verified in this task** — Local syntax and documentation checks passed. The repository has a DEBUG JavaScriptCore smoke check and no identified automated test target, CI workflow, or configured lint or format runner. Xcode Build/Test and runtime checks were left for manual verification.
+The iOS app has a DEBUG JavaScriptCore smoke check. Xcode Build/Test and signed-in runtime checks are manual. The separate distribution portal documents its own local checks and tests.
 
 ## Known limitations
 
 - YouTube and YouTube Music depend on unofficial provider interfaces. Response shapes, media formats, region rules, rate limits, and session expiry can affect browsing and playback.
 - Link support varies by extractor and format. An available format in the picker can still fail during transfer, conversion, or playback.
-- Account history deletion remains a stub. The Library's subscribed-channel list is wired. The standalone subscription video feed is inactive.
+- Watch Later reordering and Watch history removal depend on metadata supplied by YouTube. Missing metadata can disable reordering or prevent removal for a specific history entry.
+- The standalone subscription video feed is inactive. The Library's subscribed-channel list is available.
 - Sign-in can expire and require a fresh WebView login. Device signing, Mac compatibility, and route-specific playback need verification on the intended hardware.
 
 ## License

@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-HK">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>FreeTube · Distribution</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/"
+        ><img src="/icon.svg" alt="" /><span>FreeTube</span></a
+      ><button
+        class="language"
+        id="language"
+        type="button"
+        aria-label="Change language"
+      >
+        EN
+      </button>
+    </header>
+    <main class="page">
+      <section class="hero">
+        <div>
+
+          <h1 data-i18n="heroTitle">FreeTube 私人分發</h1>
+          <p class="lead" data-i18n="heroBody">
+            登記你的 iPhone 或 iPad，再安裝或更新已獲授權的版本。
+          </p>
+        </div>
+        <div class="hero-mark" aria-hidden="true">
+          <img src="/icon.svg" alt="" />
+        </div>
+      </section>
+      <div
+        id="notice"
+        class="notice"
+        role="status"
+        aria-live="polite"
+        hidden
+      ></div>
+      <section id="invite-panel" class="card narrow" hidden>
+        <h2 data-i18n="inviteTitle">輸入邀請碼</h2>
+        <p data-i18n="inviteBody">請輸入管理員提供的邀請碼以繼續。</p>
+        <form id="invite-form" class="stack">
+          <label for="invite-code" data-i18n="inviteCode">邀請碼</label>
+          <div class="inline">
+            <input id="invite-code" autocapitalize="off" spellcheck="false" maxlength="64" autocomplete="off" required /><button
+              class="primary"
+              data-i18n="continue"
+            >
+              繼續
+            </button>
+          </div>
+        </form>
+      </section>
+      <div id="portal" hidden>
+        <section class="card">
+          <div class="section-heading">
+            <div>
+              <h2 data-i18n="deviceTitle">你的裝置</h2>
+              <p data-i18n="deviceIntro">
+                登記這部裝置，等待管理員及 Apple 完成授權。
+              </p>
+            </div>
+            <span id="device-badge" class="badge"></span>
+          </div>
+          <div id="device-details"></div>
+          <div id="registration">
+            <div class="steps" id="profile-steps">
+              <div>
+                <span>1</span>
+                <p data-i18n="profileStep">
+                  下載設定描述檔，並在「設定」中安裝，以驗證裝置識別碼。
+                </p>
+              </div>
+              <div>
+                <span>2</span>
+                <p data-i18n="returnStep">
+                  回到 Safari，填寫裝置名稱並送出。你亦可手動輸入 UDID。
+                </p>
+              </div>
+            </div>
+            <button
+              id="profile"
+              class="secondary"
+              type="button"
+              data-i18n="profileButton"
+            >
+              下載驗證描述檔
+            </button>
+            <p class="caption" id="profile-help" data-i18n="profileHelp">
+              下載後，開啟「設定」＞「已下載描述檔」完成安裝，再返回 Safari。如描述檔仍然存在，可到「設定」＞「一般」＞「VPN 與裝置管理」選取 FreeTube 描述檔並移除。
+            </p>
+            <div id="verified-result" class="result" hidden>
+              <p class="caption" data-i18n="verifiedUdid">已驗證 UDID</p>
+              <div class="inline">
+                <code id="verified-udid"></code>
+                <button id="copy-udid" class="secondary" type="button" data-i18n="copy">複製</button>
+              </div>
+            </div>
+            <form id="device-form" class="form-grid">
+              <div>
+                <label for="device-name" data-i18n="deviceName">裝置名稱</label
+                ><input
+                  id="device-name"
+                  required
+                  maxlength="80"
+                  autocomplete="off"
+                  placeholder="iPhone"
+                />
+              </div>
+              <div>
+                <label for="device-udid" data-i18n="udidLabel"
+                  >UDID（手動輸入）</label
+                ><input
+                  id="device-udid" autocapitalize="off" aria-describedby="udid-hint"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+              <p id="udid-hint" class="caption wide"></p>
+              <div>
+                <label for="platform" data-i18n="platform">平台</label
+                ><select id="platform">
+                  <option value="ios">iPhone (iOS)</option>
+                  <option value="ipados">iPad (iPadOS)</option>
+                </select>
+              </div>
+              <div>
+                <label for="model" data-i18n="model">裝置型號（選填）</label
+                ><input id="model" maxlength="60" autocomplete="off" />
+              </div>
+              <div>
+                <label for="os" data-i18n="os">系統版本（選填）</label
+                ><input id="os" maxlength="40" autocomplete="off" />
+              </div>
+              <button class="primary" data-i18n="submitDevice">送出裝置</button>
+            </form>
+          </div>
+        </section>
+        <section class="card release-card">
+          <div id="release"></div>
+        </section>
+        <section class="info">
+          <h2 data-i18n="howTitle">安裝前須知</h2>
+          <div class="info-grid">
+            <div>
+              <h3 data-i18n="authTitle">裝置授權</h3>
+              <p data-i18n="authBody">
+                管理員需要在 Apple Developer
+                登記你的裝置，並提供包含該裝置的簽署版本。網站的登記狀態本身不會更改
+                Apple 的授權。
+              </p>
+            </div>
+            <div>
+              <h3 data-i18n="updatesTitle">更新與有效期</h3>
+              <p data-i18n="updatesBody">
+                請直接安裝新版覆蓋現有 App，並先備份重要資料。網站會顯示目前可供下載的版本，你可在 FreeTube 內確認已安裝版本。
+              </p>
+            </div>
+            <div>
+              <h3 data-i18n="removeTitle">移除與私隱</h3>
+              <p data-i18n="removeBody">
+                驗證描述檔用於取得裝置識別碼；完成後可於「設定」移除。從網站撤銷裝置存取不會自動移除已安裝的
+                App 或更改 iOS 設定。
+              </p>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+    <footer>
+      <span>FreeTube</span><span data-i18n="footer">私人版本發佈</span>
+    </footer>
+  </body>
+</html>

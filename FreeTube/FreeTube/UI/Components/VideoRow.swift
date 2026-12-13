@@ -14,6 +14,7 @@ struct VideoRow: View {
     var onTap: () -> Void = {}
     var showsMoreMenu: Bool = false
     var historyPosition: TimeInterval = 0
+    var onRemoveFromHistory: (() -> Void)? = nil
     private let thumbnailSize = CGSize(width: 168, height: 96)
 
     /// Playback count + relative upload date joined by a middle dot. Either half can be empty
@@ -33,7 +34,7 @@ struct VideoRow: View {
             .accessibilityElement(children: .combine)
 
             if showsMoreMenu {
-                VideoMoreActionsMenu(video: video)
+                VideoMoreActionsMenu(video: video, onRemoveFromHistory: onRemoveFromHistory)
             }
         }
     }

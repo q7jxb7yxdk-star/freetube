@@ -46,4 +46,25 @@ struct PlaylistDetails: Sendable {
     let playlist: Playlist
     let videos: [Video]
     let continuationToken: String?
+    let playlistVideoIDs: [String?]
+
+    init(playlist: Playlist, videos: [Video], continuationToken: String?, playlistVideoIDs: [String?] = []) {
+        self.playlist = playlist
+        self.videos = videos
+        self.continuationToken = continuationToken
+        // YouTubeKit may omit IDs for some renderer types. Without a complete
+        // positional mapping, an ID from this page could refer to a different row.
+        self.playlistVideoIDs = playlistVideoIDs.count == videos.count
+            ? playlistVideoIDs
+            : Array(repeating: nil, count: videos.count)
+    }
+
+    func appending(_ page: Self) -> Self {
+        Self(
+            playlist: playlist,
+            videos: videos + page.videos,
+            continuationToken: page.continuationToken,
+            playlistVideoIDs: playlistVideoIDs + page.playlistVideoIDs
+        )
+    }
 }

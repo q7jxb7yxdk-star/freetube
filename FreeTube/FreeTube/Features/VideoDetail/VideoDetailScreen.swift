@@ -111,9 +111,9 @@ struct VideoDetailScreen: View {
         if !info.recommended.isEmpty {
             SectionHeader(title: "Up next")
             ForEach(info.recommended) { video in
-                VideoRow(video: video) {
+                VideoRow(video: video, onTap: {
                     player.load(video)
-                }
+                })
             }
         }
     }

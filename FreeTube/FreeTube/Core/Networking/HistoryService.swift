@@ -2,13 +2,17 @@ import Foundation
 import OSLog
 import YouTubeKit
 
-struct YouTubeHistoryItem: Sendable {
+struct YouTubeHistoryItem: Identifiable, Sendable {
+    let id: UUID
     let video: Video
     let startAt: TimeInterval
+    let suppressToken: String?
 
-    nonisolated init(_ video: YTVideo) {
+    nonisolated init(_ video: YTVideo, suppressToken: String?) {
+        id = UUID()
         self.video = Mappers.video(from: video)
         startAt = TimeInterval(video.startTime ?? 0)
+        self.suppressToken = suppressToken?.isEmpty == false ? suppressToken : nil
     }
 }
 
@@ -20,7 +24,15 @@ struct WatchHistoryPage: Sendable {
 protocol HistoryServicing: Sendable {
     func fetch() async throws -> WatchHistoryPage
     func fetchMore(continuation: String) async throws -> WatchHistoryPage
-    func remove(videoID: String) async throws
+    func remove(suppressToken: String) async throws
+}
+
+private enum HistoryRemovalError: LocalizedError {
+    case rejected
+
+    var errorDescription: String? {
+        String(localized: "YouTube couldn’t remove this item from watch history.")
+    }
 }
 
 /// Wraps `HistoryResponse` (groups videos by date) and `RemoveVideoFromHistroryResponse`. The
@@ -138,15 +150,29 @@ final class HistoryService: HistoryServicing {
         } catch {
             throw YouTubeServiceError.network(error)
         }
+        guard !response.isDisconnected else {
+            throw YouTubeServiceError.notAuthenticated
+        }
         return WatchHistoryPage(
             items: flatten(response.results),
             continuationToken: response.continuationToken
         )
     }
 
-    func remove(videoID: String) async throws {
-        log.info("Remove from history \(videoID, privacy: .public) — not implemented (needs suppress token)")
-        throw YouTubeServiceError.notAuthenticated
+    func remove(suppressToken: String) async throws {
+        guard !client.cookies.isEmpty else { throw YouTubeServiceError.notAuthenticated }
+
+        let response: RemoveVideoFromHistroryResponse
+        do {
+            response = try await RemoveVideoFromHistroryResponse.sendThrowingRequest(
+                youtubeModel: client.model,
+                data: [.movingVideoId: suppressToken]
+            )
+        } catch {
+            throw YouTubeServiceError.network(error)
+        }
+        guard !response.isDisconnected else { throw YouTubeServiceError.notAuthenticated }
+        guard response.success else { throw HistoryRemovalError.rejected }
     }
 
     /// Flattens `HistoryBlock` groups into a single list, preserving the response's
@@ -157,9 +183,12 @@ final class HistoryService: HistoryServicing {
             for entry in block.contentsArray {
                 switch entry {
                 case let video as HistoryResponse.HistoryBlock.VideoWithToken:
-                    out.append(YouTubeHistoryItem(video.video))
+                    out.append(YouTubeHistoryItem(video.video, suppressToken: video.suppressToken))
                 case let group as HistoryResponse.HistoryBlock.ShortsBlock:
-                    out.append(contentsOf: group.shorts.map(YouTubeHistoryItem.init))
+                    for (index, short) in group.shorts.enumerated() {
+                        let token = group.suppressTokens.indices.contains(index) ? group.suppressTokens[index] : nil
+                        out.append(YouTubeHistoryItem(short, suppressToken: token))
+                    }
                 default:
                     break
                 }
