@@ -53,7 +53,7 @@ Video-on-demand and high-quality live playback compare concurrent lookups. A fiv
 
 Music uses AVFoundation for saved audio first, then guest TVHTML5 AAC candidates and default/visionOS yt-dlp probes. The music queue owns track selection, shuffled order and repeat separately from the video queue. Video recommendations can populate Up Next after playback starts. Eligible video playback samples positions for local resume and optional watch reporting independently of stream resolution.
 
-`PlayerStateManager` publishes a completion event when VLCKit or AVPlayer reaches the end of the current item. While the expanded player is open in an active landscape window, `FullScreenPlayer` requests portrait orientation for that window scene through UIKit. The request leaves the player open and queue advancement follows its existing rules. Portrait playback leaves the orientation unchanged. Rotation after playback still needs device verification.
+`PlayerStateManager` updates `playbackCompletionID` when VLCKit or AVPlayer reaches the end of the current item. `FullScreenPlayer` handles the event while the expanded player is open in an active landscape layout. On iPad, it shows the standard player layout if playback has stopped, and iPadOS continues to manage the window orientation. The player resumes its size-based layout when playback starts again or the player closes. On iPhone, the player requests portrait through UIKit when the hosting window scene is in landscape and logs any rejection. The player stays open, and queue advancement follows its existing rules. The standard layout transition was observed on iPad. The iPhone test log contained no rotation rejection, and the resulting window orientation was not recorded.
 
 ### Downloads and link extraction
 

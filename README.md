@@ -6,7 +6,7 @@ FreeTube is a native SwiftUI client for browsing and playing YouTube videos and 
 
 - **Implemented** — Browse the YouTube home feed, search across videos, playlists, and channels, and switch to YouTube Music for music search and discovery. Recent searches are stored locally.
 - **Implemented** — Play local files or supported streams through a shared mini-player and expanded player. Playback supports queues, resume positions, and route-dependent controls. Music has its own queue, shuffle, repeat, local playlists, and offline audio.
-- **Implemented, device behavior unverified** — When playback finishes in landscape full screen, the expanded player requests a return to portrait and stays open. Playback that finishes in portrait stays in portrait.
+- **Implemented** — After landscape full-screen playback ends, iPad returns to the standard player layout with playback controls and the selected panel. On iPhone, the expanded player stays open and asks iOS to return the window to portrait.
 - **Implemented, optional sign-in** — Sign in from Library to access account history, playlists, liked videos, Watch Later, subscribed channels, and supported engagement actions. A Google Cloud API key is unnecessary.
 - **Implemented, optional sign-in** — In **Watch later**, use a video's **•••** menu to move it up or down, remove it from the playlist, download it, or share its YouTube link. In **Watch history**, use **••• → Remove from watch history** or swipe left to remove an entry from your YouTube history.
 - **Implemented** — Save eligible YouTube videos and music tracks for offline use. The Link tab probes a pasted URL, presents detected formats, and can transfer or convert eligible audio and video.

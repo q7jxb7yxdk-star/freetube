@@ -38,6 +38,7 @@ struct FullScreenPlayer: View {
     @State private var showsLandscapeMoreActions = false
     @State private var landscapeControlsActivityID = UUID()
     @State private var windowAnchor = UIView()
+    @State private var showsStandardLayoutAfterCompletion = false
     @GestureState private var isHoldingVideo = false
     /// Currently-pushed channel (nil = panel mode). When non-nil, the lower section swaps the
     /// metadata + comments/queue panel for a NavigationStack rooted at `ChannelScreen`. Keeping
@@ -72,12 +73,15 @@ struct FullScreenPlayer: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let isLandscape = !MacIntegration.isRunningOnMac && proxy.size.width > proxy.size.height
+            let isWide = !MacIntegration.isRunningOnMac && proxy.size.width > proxy.size.height
+            let isLandscape = isWide && !showsStandardLayoutAfterCompletion
+            let standardVideoHeight = proxy.size.width * 9 / 16
+            let maxVideoHeight = isWide ? min(standardVideoHeight, proxy.size.height / 2) : standardVideoHeight
             VStack(spacing: 0) {
                 GeometryReader { videoProxy in
                     playerViewport(size: videoProxy.size, isLandscape: isLandscape)
                 }
-                .frame(minHeight: 0, maxHeight: isLandscape ? .infinity : proxy.size.width * 9 / 16)
+                .frame(minHeight: 0, maxHeight: isLandscape ? .infinity : maxVideoHeight)
                 .layoutPriority(1)
 
                 if !isLandscape {
@@ -118,11 +122,16 @@ struct FullScreenPlayer: View {
             }
             .statusBarHidden(isLandscape)
             .onChange(of: isLandscape) { showsLandscapeControls = false }
+            .onChange(of: isWide) {
+                if !isWide { showsStandardLayoutAfterCompletion = false }
+            }
             .onChange(of: player.playbackCompletionID) {
-                guard isLandscape, player.fullScreenPresented, popupDidOpen, scenePhase == .active,
-                      let windowScene = windowAnchor.window?.windowScene,
-                      windowScene.effectiveGeometry.interfaceOrientation.isLandscape else { return }
-                windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+                guard isLandscape, player.fullScreenPresented, popupDidOpen, scenePhase == .active else { return }
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    showsStandardLayoutAfterCompletion = !player.isPlaying
+                } else {
+                    requestPortraitOrientation()
+                }
             }
         }
         .background {
@@ -133,17 +142,27 @@ struct FullScreenPlayer: View {
         .preferredColorScheme(.dark)
         .onChange(of: player.fullScreenPresented) {
             if !player.fullScreenPresented {
+                showsStandardLayoutAfterCompletion = false
                 showsLandscapeControls = false
                 player.endPlaybackBoost()
             }
         }
         .onChange(of: popupDidOpen) {
-            if !popupDidOpen { player.endPlaybackBoost() }
+            if !popupDidOpen {
+                showsStandardLayoutAfterCompletion = false
+                player.endPlaybackBoost()
+            }
         }
         .onChange(of: scenePhase) {
             if scenePhase != .active { player.endPlaybackBoost() }
         }
-        .onDisappear { player.endPlaybackBoost() }
+        .onDisappear {
+            showsStandardLayoutAfterCompletion = false
+            player.endPlaybackBoost()
+        }
+        .onChange(of: player.isPlaying) {
+            if player.isPlaying { showsStandardLayoutAfterCompletion = false }
+        }
         .onChange(of: player.isMusicPlayback ? nil : player.currentVideo?.id, initial: true) {
             details = nil
             isDetailsExpanded = false
@@ -198,6 +217,16 @@ struct FullScreenPlayer: View {
             set: { player.youtubeSubtitleLoadFailed = $0 }
         )) {
             Button("OK", role: .cancel) {}
+        }
+    }
+
+    private func requestPortraitOrientation() {
+        guard let windowScene = windowAnchor.window?.windowScene,
+              windowScene.effectiveGeometry.interfaceOrientation.isLandscape else { return }
+        let log = AppLog(subsystem: "com.leshko.freetube", category: "FullScreenPlayer")
+        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { error in
+            let error = error as NSError
+            log.notice("Portrait request failed (\(error.domain, privacy: .public), code \(error.code))")
         }
     }
 
