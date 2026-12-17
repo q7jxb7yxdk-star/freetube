@@ -38,7 +38,7 @@ struct HistoryScreen: View {
             let removeFromHistory: () -> Void = { Task { await model.remove(item) } }
             VideoRow(
                 video: item.video,
-                onTap: { player.load(item.video, startAt: item.startAt) },
+                onTap: { player.load(item.video, historyPosition: item.startAt) },
                 showsMoreMenu: true,
                 historyPosition: item.startAt,
                 onRemoveFromHistory: removeFromHistory

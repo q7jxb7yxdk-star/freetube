@@ -508,7 +508,7 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         return abs(time - position) <= 0.5
     }
 
-    private var currentDuration: TimeInterval {
+    var currentDuration: TimeInterval {
         let seconds = (player.media?.length.value?.doubleValue ?? 0) / 1000
         return seconds.isFinite && seconds > 0 ? seconds : duration
     }

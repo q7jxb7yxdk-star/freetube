@@ -90,6 +90,19 @@ final class PlayerStateManager {
         var maximumResolution: Int? = nil
     }
 
+    private nonisolated struct StartPosition {
+        var seconds: TimeInterval = 0
+        var deviceFallback: TimeInterval?
+
+        func historyTarget(duration: TimeInterval, listedDuration: TimeInterval?) -> TimeInterval? {
+            guard let deviceFallback else { return nil }
+            let length = duration.isFinite && duration > 0 ? duration : (listedDuration ?? 0)
+            return [seconds, deviceFallback].first { position in
+                position.isFinite && position > 0 && (!length.isFinite || length <= 0 || position < length)
+            } ?? 0
+        }
+    }
+
     private struct ForegroundVideoResume {
         let playback: VLCKitPlayback
         let position: TimeInterval
@@ -497,7 +510,8 @@ final class PlayerStateManager {
             guard let self, !Task.isCancelled else { return }
             let startAt = resumeFromDeviceHistory ? await self.deviceResumePosition(for: progressID) : 0
             await self.resolveAndPlay(
-                video: synthetic, fileURL: fileURL, autoplay: true, skipRecommendations: true, startAt: startAt
+                video: synthetic, fileURL: fileURL, autoplay: true, skipRecommendations: true,
+                startAt: StartPosition(seconds: startAt)
             )
         }
     }
@@ -551,14 +565,17 @@ final class PlayerStateManager {
         autoplay: Bool = true,
         skipRecommendations: Bool = false,
         startAt: TimeInterval = 0,
+        historyPosition: TimeInterval? = nil,
         resumeFromLocalHistory: Bool = false,
         resumeFromDeviceHistory: Bool = false,
         expandPlayer: Bool = true,
         musicPlayback: Bool = false
     ) {
-        log.info("load(\(video.id, privacy: .public)) autoplay=\(autoplay, privacy: .public) skipRecs=\(skipRecommendations, privacy: .public) startAt=\(startAt, privacy: .public)s")
+        let requestedStart = startAt == 0 ? (historyPosition ?? 0) : startAt
+        log.info("load(\(video.id, privacy: .public)) autoplay=\(autoplay, privacy: .public) skipRecs=\(skipRecommendations, privacy: .public) startAt=\(requestedStart, privacy: .public)s")
         queueAcceptsRecommendations = !skipRecommendations
         playbackResolutionTask?.cancel()
+        if historyPosition != nil { saveCurrentThumbnailProgress() }
         resetStreamResolution(keepingAirPlay: isAirPlayMode && !musicPlayback)
         // Stop the previous video while the selected video's playback URL resolves.
         if isPlaying {
@@ -593,6 +610,14 @@ final class PlayerStateManager {
                 await self.startMusicPlayback(videoID: video.id)
                 return
             }
+            if let historyPosition, !video.isLive, startAt == 0 {
+                let devicePosition = await self.deviceResumePosition(for: video.id)
+                await self.resolveAndPlay(
+                    video: video, autoplay: autoplay, skipRecommendations: skipRecommendations,
+                    startAt: StartPosition(seconds: historyPosition, deviceFallback: devicePosition)
+                )
+                return
+            }
             var requestedPosition = startAt
             if resumeFromLocalHistory || resumeFromDeviceHistory, startAt == 0, !video.isLive {
                 if !resumeFromDeviceHistory, let accountPosition = await HistoryService().resumePosition(for: video) {
@@ -604,7 +629,8 @@ final class PlayerStateManager {
             let position = !video.isLive && requestedPosition.isFinite && requestedPosition > 0
                 && (video.duration.map { $0 <= 0 || requestedPosition < $0 } ?? true) ? requestedPosition : 0
             await self.resolveAndPlay(
-                video: video, autoplay: autoplay, skipRecommendations: skipRecommendations, startAt: position
+                video: video, autoplay: autoplay, skipRecommendations: skipRecommendations,
+                startAt: StartPosition(seconds: position)
             )
         }
     }
@@ -1336,7 +1362,8 @@ final class PlayerStateManager {
         videoResumePreparation = Task { [weak self] in
             guard !Task.isCancelled, let self else { return }
             let ready = await self.startVLC(
-                source, selection: self.selectedStreamResolution, startAt: position, foregroundPreparation: .videoOnly
+                source, selection: self.selectedStreamResolution, startAt: StartPosition(seconds: position),
+                foregroundPreparation: .videoOnly
             )
             guard !Task.isCancelled else { return }
             let shouldPlay = self.isWaitingForVideoResume
@@ -1369,8 +1396,10 @@ final class PlayerStateManager {
 
             self.log.notice("VLCKit did not verify video after enabling audio; rebuilding with audio selected from startup")
             self.discardForegroundVideoReplacement()
-            if await self.startVLC(source, selection: self.selectedStreamResolution, startAt: resume.position,
-                                   foregroundPreparation: .withAudio),
+            if await self.startVLC(
+                source, selection: self.selectedStreamResolution, startAt: StartPosition(seconds: resume.position),
+                foregroundPreparation: .withAudio
+            ),
                let retry = self.stagedVLCPlayback,
                await self.verifyAndPromoteForegroundVideo(retry, resume: resume, source: source) { return }
             guard !Task.isCancelled else { return }
@@ -1504,9 +1533,11 @@ final class PlayerStateManager {
             guard let self, !Task.isCancelled else { return }
             let started: Bool
             if let localSource {
-                started = await self.startVLC(localSource, selection: self.selectedStreamResolution, startAt: startAt)
+                started = await self.startVLC(
+                    localSource, selection: self.selectedStreamResolution, startAt: StartPosition(seconds: startAt)
+                )
             } else {
-                started = await self.startStreaming(videoID: videoID, startAt: startAt)
+                started = await self.startStreaming(videoID: videoID, startAt: StartPosition(seconds: startAt))
             }
             guard !Task.isCancelled else { return }
             self.streamRecoveryTask = nil
@@ -1522,7 +1553,7 @@ final class PlayerStateManager {
     }
 
     private func startVLC(
-        _ source: VLCSource, selection: Int? = nil, continuing: Bool = false, startAt: TimeInterval = 0,
+        _ source: VLCSource, selection: Int? = nil, continuing: Bool = false, startAt: StartPosition = .init(),
         foregroundPreparation: VLCKitPlayback.ForegroundPreparation? = nil
     ) async -> Bool {
         guard !Task.isCancelled, stagedVLCPlayback == nil else { return false }
@@ -1566,7 +1597,7 @@ final class PlayerStateManager {
         let previousVLC = vlcPlayback
         let previousAV = player.currentItem
         let resume = continuing && (previousVLC?.isPlaying ?? (player.timeControlStatus != .paused))
-        let position = continuing ? (previousVLC?.elapsed ?? previousAV?.currentTime().seconds ?? elapsed) : startAt
+        let position = continuing ? (previousVLC?.elapsed ?? previousAV?.currentTime().seconds ?? elapsed) : startAt.seconds
         // Initial playback may fall back to the beginning. Recovery must keep the saved position.
         if streamRecoveryTask != nil || preparingForegroundResume, playback.duration > 0, position >= playback.duration {
             return false
@@ -1575,7 +1606,8 @@ final class PlayerStateManager {
             pause(finalizingWatchHistory: false)
             isFinishingHandoff = true
         }
-        let target = continuing || playback.duration <= 0 || position < playback.duration ? position : 0
+        let historyTarget = resolveHistoryTarget(startAt, duration: playback.currentDuration)
+        let target = historyTarget ?? (continuing || playback.duration <= 0 || position < playback.duration ? position : 0)
         let started = await playback.finish(
             at: target.isFinite ? max(0, target) : 0, autoplay: resume, rate: player.defaultRate,
             requireBufferedVideo: requireBufferedVideo
@@ -1594,6 +1626,9 @@ final class PlayerStateManager {
             playback.stop()
             if resume { play() }
             logVLCFailure(playback)
+            return false
+        }
+        if let historyTarget, !verifyHistoryStart(historyTarget, actual: playback.playbackPosition, engine: "VLCKit") {
             return false
         }
 
@@ -2203,14 +2238,14 @@ final class PlayerStateManager {
     }
 
     private func resolveAndPlay(
-        video: Video, fileURL: URL? = nil, autoplay: Bool, skipRecommendations: Bool, startAt: TimeInterval = 0
+        video: Video, fileURL: URL? = nil, autoplay: Bool, skipRecommendations: Bool, startAt: StartPosition
     ) async {
         guard !Task.isCancelled else { return }
         let localFile = fileURL ?? DownloadManager.shared.localFile(for: video.id)
         var started = await startPlayback(videoID: video.id, localFile: localFile, startAt: startAt)
-        if !started, startAt > 0, !Task.isCancelled {
+        if !started, startAt.seconds > 0 || (startAt.deviceFallback ?? 0) > 0, !Task.isCancelled {
             log.notice("Could not start playback at the saved position. Retrying from the beginning.")
-            started = await startPlayback(videoID: video.id, localFile: localFile, startAt: 0)
+            started = await startPlayback(videoID: video.id, localFile: localFile, startAt: StartPosition())
         }
         guard !Task.isCancelled else { return }
         guard started else {
@@ -2225,7 +2260,19 @@ final class PlayerStateManager {
         }
     }
 
-    private func startPlayback(videoID: String, localFile: URL?, startAt: TimeInterval) async -> Bool {
+    private func resolveHistoryTarget(_ startAt: StartPosition, duration: TimeInterval) -> TimeInterval? {
+        let listedDuration = currentVideo?.duration
+        guard let target = startAt.historyTarget(duration: duration, listedDuration: listedDuration) else { return nil }
+        log.info("History resume: requested=\(startAt.seconds, privacy: .public)s device=\(startAt.deviceFallback ?? 0, privacy: .public)s listedDuration=\(listedDuration ?? 0, privacy: .public)s mediaDuration=\(duration, privacy: .public)s target=\(target, privacy: .public)s")
+        return target
+    }
+
+    private func verifyHistoryStart(_ target: TimeInterval, actual: TimeInterval, engine: String) -> Bool {
+        log.info("History resume (\(engine, privacy: .public)): target=\(target, privacy: .public)s actual=\(actual, privacy: .public)s")
+        return target == 0 || abs(actual - target) <= 0.5
+    }
+
+    private func startPlayback(videoID: String, localFile: URL?, startAt: StartPosition) async -> Bool {
         if let localFile {
             let source = VLCSource(url: localFile)
             if isAirPlayMode { return await startNativeAirPlaySource(source, startAt: startAt) }
@@ -2234,7 +2281,7 @@ final class PlayerStateManager {
         return await startStreaming(videoID: videoID, startAt: startAt)
     }
 
-    private func startStreaming(videoID: String, startAt: TimeInterval) async -> Bool {
+    private func startStreaming(videoID: String, startAt: StartPosition) async -> Bool {
         let quality = DownloadManager.shared.currentStreamingQuality
         log.info("Resolving stream quality=\(quality.rawValue, privacy: .public)")
         if currentVideo?.isLive == false || quality == .highest || quality == .p2160 {
@@ -2295,7 +2342,7 @@ final class PlayerStateManager {
         }
     }
 
-    private func startHighestStream(videoID: String, maxHeight: Int?, startAt: TimeInterval) async -> Bool {
+    private func startHighestStream(videoID: String, maxHeight: Int?, startAt: StartPosition) async -> Bool {
         let sources = StreamSource.allCases
         let (results, continuation) = AsyncStream<(StreamSource?, [StreamCandidate])>.makeStream()
         let lookups = sources.filter { $0 != .ytDlp }.map { source in
@@ -2433,7 +2480,7 @@ final class PlayerStateManager {
 
     private func tryStreams(
         _ candidates: [StreamCandidate], maxHeight: Int?, attempted: inout Set<URL>, limit: Int,
-        preferHighestHLS: Bool = false, startAt: TimeInterval = 0
+        preferHighestHLS: Bool = false, startAt: StartPosition = .init()
     ) async -> Bool {
         var remaining = limit
         for candidate in candidates {
@@ -2465,19 +2512,21 @@ final class PlayerStateManager {
     }
 
     private func startNativeAirPlaySource(
-        _ source: VLCSource, candidate: StreamCandidate? = nil, startAt: TimeInterval
+        _ source: VLCSource, candidate: StreamCandidate? = nil, startAt: StartPosition
     ) async -> Bool {
         player.allowsExternalPlayback = true
         let item = AVPlayerItem(url: source.url)
         if candidate?.kind == .hlsMaster { applyStreamLimit(source.maximumResolution, to: item) }
         guard await prepareStream(item, label: "AirPlay source"), !Task.isCancelled else { return false }
         let duration = item.duration.seconds
-        if streamRecoveryTask != nil, duration > 0, startAt >= duration {
+        if streamRecoveryTask != nil, duration > 0, startAt.seconds >= duration {
             player.removeAllItems()
             return false
         }
-        if startAt > 0, !duration.isFinite || duration <= 0 || startAt < duration {
-            let target = CMTime(seconds: startAt, preferredTimescale: 600)
+        let historyTarget = resolveHistoryTarget(startAt, duration: duration)
+        let position = historyTarget ?? startAt.seconds
+        if position > 0, !duration.isFinite || duration <= 0 || position < duration {
+            let target = CMTime(seconds: position, preferredTimescale: 600)
             let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
             let didSeek = await player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance)
             guard !Task.isCancelled, player.currentItem === item else { return false }
@@ -2485,6 +2534,10 @@ final class PlayerStateManager {
                 player.removeAllItems()
                 return false
             }
+        }
+        if let historyTarget, !verifyHistoryStart(historyTarget, actual: item.currentTime().seconds, engine: "AVPlayer") {
+            player.removeAllItems()
+            return false
         }
         currentVLCSource = source
         let master = candidate.flatMap { candidate in
@@ -2500,7 +2553,7 @@ final class PlayerStateManager {
 
     private func tryVLCCandidate(
         _ candidate: StreamCandidate, maxHeight: Int?, selection: Int? = nil, continuing: Bool = false,
-        startAt: TimeInterval = 0
+        startAt: StartPosition = .init()
     ) async -> Bool {
         if candidate.kind == .hlsMaster {
             return await tryVLCHLS(
@@ -2515,7 +2568,7 @@ final class PlayerStateManager {
 
     private func tryVLCHLS(
         _ candidate: StreamCandidate, maxHeight: Int?, selection: Int?,
-        cachedPlaylist: HLSResolutionPlaylist? = nil, continuing: Bool = false, startAt: TimeInterval = 0
+        cachedPlaylist: HLSResolutionPlaylist? = nil, continuing: Bool = false, startAt: StartPosition = .init()
     ) async -> Bool {
         var playlist = cachedPlaylist ?? candidate.playlist
         if playlist == nil { playlist = try? await HLSResolutionPlaylist.load(from: candidate.url) }
