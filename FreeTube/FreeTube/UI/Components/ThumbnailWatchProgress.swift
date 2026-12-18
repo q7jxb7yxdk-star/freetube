@@ -2,8 +2,6 @@ import SwiftUI
 
 @available(iOS 17.0, *)
 struct ThumbnailWatchProgress: View {
-    @Environment(PlayerStateManager.self) private var player
-
     private let id: String?
     private let historyPosition: TimeInterval
     private let duration: TimeInterval?
@@ -22,9 +20,6 @@ struct ThumbnailWatchProgress: View {
 
     private var fraction: Double {
         guard let id else { return 0 }
-        if let saved = player.thumbnailProgress(for: id), saved.isFinite, saved > 0 {
-            return min(saved, 1)
-        }
         if let duration, duration.isFinite, duration > 0,
            historyPosition.isFinite, historyPosition > 0 {
             return min(historyPosition / duration, 1)

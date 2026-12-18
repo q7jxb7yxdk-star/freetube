@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import OSLog
 
-/// Checks the official stable yt-dlp channel and stages compatible updates for the next launch.
+/// Checks the official stable channel and stages a verified yt-dlp/EJS pair for the next launch.
 @available(iOS 17.0, *)
 @Observable
 @MainActor
@@ -47,18 +47,18 @@ final class YtDlpUpdater {
         do {
             let versions = try await PythonRunner.shared.runIsolated { try YtDlpModule.runtimeVersions() }
             preferences.ytDlpVersion = versions.ytDlp
-            log.info("Embedded Python \(versions.python, privacy: .public); yt-dlp \(versions.ytDlp, privacy: .public); SSL loaded")
+            log.info("Embedded Python \(versions.python, privacy: .public); yt-dlp \(versions.ytDlp, privacy: .public); EJS \(versions.ejs, privacy: .public); SSL loaded")
             guard checkRelease else { return .noChange(version: versions.ytDlp) }
 
             let release = try await YtDlpModule.latestRelease()
             let result: UpdateResult
             if YtDlpModule.isNewer(release.tag_name, than: versions.ytDlp) {
                 let data = try await YtDlpModule.download(release)
-                try await PythonRunner.shared.runIsolated {
+                let ejs = try await PythonRunner.shared.runIsolated {
                     try YtDlpModule.stage(data, version: release.tag_name)
                 }
                 result = .success(version: "\(release.tag_name) (restart required)")
-                log.info("Staged yt-dlp \(release.tag_name, privacy: .public) for the next launch")
+                log.info("Staged yt-dlp \(release.tag_name, privacy: .public) with EJS \(ejs, privacy: .public) for the next launch")
             } else {
                 result = .noChange(version: versions.ytDlp)
             }

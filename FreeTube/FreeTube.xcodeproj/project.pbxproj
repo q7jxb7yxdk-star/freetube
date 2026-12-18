@@ -396,7 +396,7 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 20261217;
+				CURRENT_PROJECT_VERSION = 20261219;
 				DEVELOPMENT_TEAM = WX793X49GJ;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -447,7 +447,7 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 20261217;
+				CURRENT_PROJECT_VERSION = 20261219;
 				DEVELOPMENT_TEAM = WX793X49GJ;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_TESTABILITY = YES;
@@ -569,7 +569,7 @@
 			repositoryURL = "https://github.com/onevcat/Kingfisher.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 8.16.0;
+				minimumVersion = 8.17.1;
 			};
 		};
 		AC591E132FB9F181009EE538 /* XCRemoteSwiftPackageReference "LNPopupUI" */ = {
@@ -577,7 +577,7 @@
 			repositoryURL = "https://github.com/LeoNatan/LNPopupUI.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 4.0.4;
+				minimumVersion = 4.0.6;
 			};
 		};
 		AC591F002FB9F300009EE538 /* XCRemoteSwiftPackageReference "FFmpeg-iOS-Support" */ = {
@@ -601,7 +601,7 @@
 			repositoryURL = "https://github.com/videolan/vlckit.git";
 			requirement = {
 				kind = revision;
-				revision = 3d0f0fa7031eab1a67c817c98a495e1c68fc998c;
+				revision = 56354b86dcb3a2d0900f9d70fb9a5f725211260d;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

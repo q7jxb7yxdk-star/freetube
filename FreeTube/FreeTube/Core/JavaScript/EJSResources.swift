@@ -1,48 +1,72 @@
 import Foundation
+import JavaScriptCore
+import PythonKit
 
-/// Loader for the bundled `yt-dlp-ejs` JavaScript solver assets.
-///
-/// We ship `core.min.js` (the N/SIG challenge solver from `yt-dlp/ejs`) and `lib.min.js`
-/// (its bundled deps: the `meriyah` JS parser + `astring` code generator) directly in the
-/// app bundle. The Python-side `yt_dlp_ejs` shim (see `PythonJSBridge`) reads these via
-/// `EJSResources.core()` / `EJSResources.lib()` and exposes them through the same
-/// `yt_dlp_ejs.yt.solver.core()` / `lib()` API yt-dlp expects.
-///
-/// **Version tracking:** `version` must match the upstream package version these files were
-/// pulled from. yt-dlp validates the version tuple's major/minor against its embedded
-/// `_SCRIPT_VERSION` (see `yt_dlp.extractor.youtube.jsc._builtin.vendor.VERSION`) — if our
-/// version doesn't match the major/minor of the yt-dlp build the user has, yt-dlp will reject
-/// our scripts and fall through to no-JS-runtime. When the YoutubeDL-iOS package upgrades
-/// yt-dlp, re-pull `yt-dlp-ejs` from PyPI and bump `version` here.
+/// Checks the solver package shipped inside the official yt-dlp archive before importing it.
 @available(iOS 17.0, *)
 nonisolated enum EJSResources {
-    /// Upstream `yt-dlp-ejs` version these JS files came from. Pulled from PyPI 2026-05-19.
-    static let version = "0.8.0"
-
-    /// Returns the contents of `core.min.js` (the N/SIG challenge solver).
-    static func core() throws -> String {
-        try loadResource(name: "core.min", ext: "js")
-    }
-
-    /// Returns the contents of `lib.min.js` (meriyah + astring bundle).
-    static func lib() throws -> String {
-        try loadResource(name: "lib.min", ext: "js")
-    }
-
-    private static func loadResource(name: String, ext: String) throws -> String {
-        guard let url = Bundle.main.url(forResource: name, withExtension: ext) else {
-            throw Error.notFound("\(name).\(ext)")
+    static func validate(in archive: PythonObject) throws -> String {
+        let requiredSource = try read(
+            "yt_dlp/extractor/youtube/jsc/_builtin/vendor/_info.py", in: archive
+        )
+        let packageSource = try read("yt_dlp_ejs/_version.py", in: archive)
+        let required = version(in: requiredSource, assignment: #"VERSION"#)
+        let packaged = version(in: packageSource, assignment: #"(?:__version__\s*=\s*)?version"#)
+        guard let required, let packaged,
+              required.split(separator: ".").prefix(2) == packaged.split(separator: ".").prefix(2) else {
+            throw YtDlpModule.ModuleError.incompatibleEJS
         }
-        return try String(contentsOf: url, encoding: .utf8)
+
+        _ = try read("yt_dlp_ejs/__init__.py", in: archive)
+        _ = try read("yt_dlp_ejs/yt/solver/__init__.py", in: archive)
+        let library = try verifiedScript("lib", in: archive, metadata: requiredSource)
+        let core = try verifiedScript("core", in: archive, metadata: requiredSource)
+        guard let context = JSGlobalContextCreate(nil) else {
+            throw YtDlpModule.ModuleError.incompatibleEJS
+        }
+        defer { JSGlobalContextRelease(context) }
+        let source = Array(("(function() {\n" + library + "\n" + core + "\n})").utf16)
+        let script = source.withUnsafeBufferPointer { JSStringCreateWithCharacters($0.baseAddress, $0.count) }
+        guard let script else { throw YtDlpModule.ModuleError.incompatibleEJS }
+        defer { JSStringRelease(script) }
+        guard JSCheckScriptSyntax(context, script, nil, 1, nil) else {
+            throw YtDlpModule.ModuleError.incompatibleEJS
+        }
+        return packaged
     }
 
-    enum Error: Swift.Error, CustomStringConvertible {
-        case notFound(String)
-
-        var description: String {
-            switch self {
-            case .notFound(let name): return "EJS resource not found in bundle: \(name)"
-            }
+    private static func read(_ member: String, in archive: PythonObject) throws -> String {
+        guard let data = try? archive.read.throwing.dynamicallyCall(withArguments: member),
+              let value = try? data.decode.throwing.dynamicallyCall(withArguments: "utf-8"),
+              let text = String(value), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw YtDlpModule.ModuleError.incompatibleEJS
         }
+        return text
+    }
+
+    private static func version(in source: String, assignment: String) -> String? {
+        capture(#"(?m)^\s*"# + assignment + #"\s*=\s*['"]([0-9]+\.[0-9]+\.[0-9]+)['"]\s*$"#, in: source)
+    }
+
+    private static func verifiedScript(_ name: String, in archive: PythonObject, metadata: String) throws -> String {
+        let source = try read("yt_dlp_ejs/yt/solver/\(name).min.js", in: archive)
+        let key = NSRegularExpression.escapedPattern(for: "yt.solver.\(name).min.js")
+        let pattern = #"(?m)^\s*['"]"# + key + #"['"]\s*:\s*['"]([a-f0-9]{128})['"]\s*,?\s*$"#
+        let expected = capture(pattern, in: metadata)
+        let hashlib = try Python.attemptImport("hashlib")
+        let bytes = try PythonObject(source).encode.throwing.dynamicallyCall(withArguments: "utf-8")
+        let hash = try hashlib.sha3_512.throwing.dynamicallyCall(withArguments: bytes)
+        let digest = try hash.hexdigest.throwing.dynamicallyCall(withArguments: [])
+        guard let expected, String(digest) == expected else {
+            throw YtDlpModule.ModuleError.incompatibleEJS
+        }
+        return source
+    }
+
+    private static func capture(_ pattern: String, in source: String) -> String? {
+        guard let expression = try? NSRegularExpression(pattern: pattern),
+              let match = expression.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)),
+              let value = Range(match.range(at: 1), in: source) else { return nil }
+        return String(source[value])
     }
 }

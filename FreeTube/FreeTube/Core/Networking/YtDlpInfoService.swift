@@ -18,15 +18,21 @@ final class YtDlpInfoService: Sendable {
     private let log = AppLog(subsystem: "com.leshko.freetube", category: "YtDlpInfoService")
 
     func probe(
-        url: String, useVisionOSClient: Bool = false, priority: PythonRunner.Priority = .high
+        url: String, useVisionOSClient: Bool = false, priority: PythonRunner.Priority = .high,
+        deadline: ContinuousClock.Instant? = nil
     ) async throws -> RemoteMedia {
+        try Task.checkCancellation()
         log.info("[probe] start url=\(url, privacy: .public)")
         let startedAt = Date()
         do {
             log.info("[probe] calling PythonRunner.runIsolated…")
             let media = try await PythonRunner.shared.runIsolated(priority: priority) { [log] () -> RemoteMedia in
+                // A retry can expire while waiting for another operation on the Python worker.
+                if let deadline, ContinuousClock.now >= deadline { throw URLError(.timedOut) }
                 log.info("[probe] inside runIsolated; calling freetube_yt_dlp_extract_info")
-                let info = try freetube_yt_dlp_extract_info(url: url, useVisionOSClient: useVisionOSClient)
+                let info = try freetube_yt_dlp_extract_info(
+                    url: url, useVisionOSClient: useVisionOSClient, shortProbe: deadline != nil
+                )
                 log.info("[probe] freetube_yt_dlp_extract_info returned; converting to RemoteMedia")
                 // For playlists yt-dlp returns `_type=playlist` with an `entries` array.
                 // v1 treats playlists as "pick the first entry" because the UI doesn't render
@@ -49,11 +55,12 @@ final class YtDlpInfoService: Sendable {
                 log.info("[probe] conversion done: title=\"\(result.title, privacy: .public)\" formats=\(result.formats.count, privacy: .public)")
                 return result
             }
+            try Task.checkCancellation()
             let dur = Date().timeIntervalSince(startedAt)
             log.info("[probe] OK in \(String(format: "%.1f", dur), privacy: .public)s — \(media.formats.count, privacy: .public) formats title=\"\(media.title, privacy: .public)\"")
             return media
         } catch {
-            log.error("[probe] failed: \(String(describing: error), privacy: .public)")
+            if !Task.isCancelled { log.error("[probe] failed: \(String(describing: error), privacy: .public)") }
             throw error
         }
     }

@@ -226,6 +226,18 @@ nonisolated struct HLSResolutionPlaylist: Sendable {
         let data: Data
         let videoItag: Int?
         let audioItag: Int?
+        fileprivate let startupPlaylists: [HLSStartupRequest.Playlist]
+
+        func probeStartupResources(attemptID: String) async {
+            await withTaskGroup(of: Void.self) { group in
+                for playlist in startupPlaylists {
+                    group.addTask { await HLSStartupRequest.probe(playlist, attemptID: attemptID) }
+                }
+            }
+            if startupPlaylists.isEmpty {
+                HLSStartupRequest.log.info("HLS request attempt=\(attemptID, privacy: .public) mode=independentProbe result=ambiguousStartupPlaylists")
+            }
+        }
     }
 
     enum VLCCodecSelection: String, Sendable {
@@ -252,8 +264,14 @@ nonisolated struct HLSResolutionPlaylist: Sendable {
     private let query: String?
     let resolutions: [Int]
 
-    static func load(from url: URL) async throws -> HLSResolutionPlaylist {
+    static func load(from url: URL, diagnosticID: String? = nil) async throws -> HLSResolutionPlaylist {
         guard url.scheme?.lowercased() == "https" else { throw URLError(.unsupportedURL) }
+        if let diagnosticID {
+            let (data, response) = try await HLSStartupRequest.fetch(
+                url, attemptID: diagnosticID, resource: "master", role: "shared"
+            )
+            return try parseMaster(data, response: response)
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 3
         configuration.timeoutIntervalForResource = 4
@@ -262,6 +280,10 @@ nonisolated struct HLSResolutionPlaylist: Sendable {
 
         let (data, response) = try await session.data(from: url)
         try Task.checkCancellation()
+        return try parseMaster(data, response: response)
+    }
+
+    private static func parseMaster(_ data: Data, response: URLResponse) throws -> HLSResolutionPlaylist {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let baseURL = http.url, baseURL.scheme?.lowercased() == "https" else {
             throw URLError(.badServerResponse)
@@ -387,7 +409,27 @@ nonisolated struct HLSResolutionPlaylist: Sendable {
                 return YouTubeMediaDiagnostics.itag(in: uri.flatMap { URL(string: $0) })
             })
         })
-        return VLCManifest(data: data, videoItag: videoItag, audioItag: audioItag)
+        var startupPlaylists: [HLSStartupRequest.Playlist] = []
+        if resolution == 2160, selected.count == 1, let variant = selected.first,
+           !headers.contains(where: { $0.hasPrefix("#EXT-X-SESSION-KEY:") }) {
+            if variant.groups["VIDEO"] == nil,
+               let uri = variant.entry.text.split(separator: "\n", maxSplits: 1).dropFirst().first,
+               let url = URL(string: String(uri), encodingInvalidCharacters: false) {
+                let role = variant.groups["AUDIO"] == nil ? "muxed" : "video"
+                startupPlaylists.append(.init(url: url, role: role))
+            }
+            if let group = variant.groups["AUDIO"], let tracks = groupsByType["AUDIO"]?[group] {
+                let choices = tracks.count == 1 ? tracks : tracks.filter {
+                    Self.attributes(in: $0.line)["DEFAULT"] == "YES"
+                }
+                if choices.count == 1, let choice = choices.first,
+                   let uri = Self.attributes(in: choice.line)["URI"],
+                   let url = URL(string: String(uri), encodingInvalidCharacters: false) {
+                    startupPlaylists.append(.init(url: url, role: "defaultAudio"))
+                }
+            }
+        }
+        return VLCManifest(data: data, videoItag: videoItag, audioItag: audioItag, startupPlaylists: startupPlaylists)
     }
 
     private static func commonItag(_ itags: [Int?]) -> Int? {
@@ -479,7 +521,7 @@ nonisolated struct HLSResolutionPlaylist: Sendable {
         query = usesQuery ? baseComponents?.percentEncodedQuery : nil
     }
 
-    private static func attributes(in line: String) -> [Substring: Substring] {
+    fileprivate static func attributes(in line: String) -> [Substring: Substring] {
         guard line.hasPrefix("#EXT-X-"), let colon = line.firstIndex(of: ":") else { return [:] }
         let list = line[line.index(after: colon)...]
         var attributes: [Substring: Substring] = [:]
@@ -506,7 +548,7 @@ nonisolated struct HLSResolutionPlaylist: Sendable {
         return expanded
     }
 
-    private static func resolveURI(_ uri: String, against baseURL: URL, variables: [String: String]) throws -> String {
+    fileprivate static func resolveURI(_ uri: String, against baseURL: URL, variables: [String: String]) throws -> String {
         let expanded = try expandVariables(in: uri, using: variables)
         guard !expanded.isEmpty, let reference = URL(string: expanded, encodingInvalidCharacters: false) else {
             throw URLError(.badURL)
@@ -517,6 +559,218 @@ nonisolated struct HLSResolutionPlaylist: Sendable {
             throw URLError(.badURL)
         }
         return resolved.absoluteString
+    }
+}
+
+/// Independent probes are capped and report their own requests, not VLC's network timings.
+fileprivate nonisolated enum HLSStartupRequest {
+    static let log = AppLog(subsystem: "com.leshko.freetube", category: "HLSStartup")
+
+    struct Playlist: Sendable {
+        let url: URL
+        let role: String
+    }
+
+    private struct Result: Sendable {
+        let data: Data
+        let response: HTTPURLResponse?
+        let error: (any Error)?
+        let connect: TimeInterval
+        let firstByte: TimeInterval
+        let bodyLimited: Bool
+    }
+
+    static func fetch(
+        _ url: URL, attemptID: String, resource: String, role: String, limit: Int? = nil, range: Bool = false
+    ) async throws -> (Data, HTTPURLResponse) {
+        let independent = resource != "master"
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        if range, let limit { request.setValue("bytes=0-\(limit - 1)", forHTTPHeaderField: "Range") }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = independent ? 2 : 3
+        configuration.timeoutIntervalForResource = independent ? 3 : 4
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        let (results, continuation) = AsyncStream<Result>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let delegate = RequestDelegate(limit: limit, requiresRange: range, independent: independent, result: continuation)
+        // Delegate callbacks are serialized by the session's default delegate queue.
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.dataTask(with: request)
+        let started = ContinuousClock.now
+        let mode = independent ? "independentProbe" : "playback"
+        let result = await withTaskCancellationHandler {
+            task.resume()
+            var iterator = results.makeAsyncIterator()
+            return await iterator.next()
+        } onCancel: {
+            task.cancel()
+        }
+        let elapsed = String(describing: started.duration(to: .now))
+        if Task.isCancelled {
+            log.info("""
+                HLS request attempt=\(attemptID, privacy: .public) mode=\(mode, privacy: .public) role=\(role, privacy: .public) \
+                resource=\(resource, privacy: .public) elapsed=\(elapsed, privacy: .public) result=cancelled
+                """)
+            throw CancellationError()
+        }
+        guard let result else { throw URLError(.unknown) }
+
+        let error = result.error as NSError?
+        let domain: String
+        switch error?.domain {
+        case NSURLErrorDomain: domain = "URL"
+        case NSPOSIXErrorDomain: domain = "POSIX"
+        case NSCocoaErrorDomain: domain = "Cocoa"
+        case nil: domain = "none"
+        default: domain = "other"
+        }
+        log.info("""
+            HLS request attempt=\(attemptID, privacy: .public) mode=\(mode, privacy: .public) role=\(role, privacy: .public) resource=\(resource, privacy: .public) \
+            status=\(result.response?.statusCode ?? 0, privacy: .public) elapsed=\(elapsed, privacy: .public) connect=\(result.connect, privacy: .public)s \
+            firstByte=\(result.firstByte, privacy: .public)s bytes=\(result.data.count, privacy: .public) limited=\(result.bodyLimited, privacy: .public) \
+            errorDomain=\(domain, privacy: .public) errorCode=\(error?.code ?? 0, privacy: .public)
+            """)
+        guard let response = result.response else { throw result.error ?? URLError(.badServerResponse) }
+        if result.bodyLimited {
+            if range { return (result.data, response) }
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+        if let error = result.error { throw error }
+        return (result.data, response)
+    }
+
+    static func probe(_ playlist: Playlist, attemptID: String) async {
+        guard isProbeURL(playlist.url), !Task.isCancelled,
+              let (data, response) = try? await fetch(
+                  playlist.url, attemptID: attemptID, resource: "childPlaylist", role: playlist.role, limit: 256 * 1024
+              ),
+              (200..<300).contains(response.statusCode),
+              let baseURL = response.url, let text = String(data: data, encoding: .utf8) else { return }
+        let resources = firstSegment(in: text, baseURL: baseURL)
+        if resources.isEmpty {
+            log.info("HLS request attempt=\(attemptID, privacy: .public) mode=independentProbe role=\(playlist.role, privacy: .public) result=ambiguousFirstSegment")
+        }
+        for (resource, url) in resources {
+            guard !Task.isCancelled else { return }
+            _ = try? await fetch(url, attemptID: attemptID, resource: resource, role: playlist.role, limit: 1024, range: true)
+        }
+    }
+
+    private static func firstSegment(in text: String, baseURL: URL) -> [(String, URL)] {
+        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard lines.first == "#EXTM3U" else { return [] }
+        var mapURL: URL?
+        var expectsSegment = false
+        for line in lines.dropFirst() {
+            let tag = line.prefix { $0 != ":" }
+            switch tag {
+            case "#EXT-X-DEFINE", "#EXT-X-BYTERANGE", "#EXT-X-GAP", "#EXT-X-STREAM-INF":
+                return []
+            case "#EXT-X-KEY":
+                guard HLSResolutionPlaylist.attributes(in: line)["METHOD"] == "NONE" else { return [] }
+            case "#EXT-X-MAP":
+                let attributes = HLSResolutionPlaylist.attributes(in: line)
+                guard attributes["BYTERANGE"] == nil, let uri = attributes["URI"],
+                      let url = resolve(String(uri), baseURL: baseURL) else { return [] }
+                mapURL = url
+            case "#EXTINF":
+                expectsSegment = true
+            default:
+                guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+                guard expectsSegment, let url = resolve(line, baseURL: baseURL) else { return [] }
+                let initSegment = mapURL.map { [("initSegment", $0)] } ?? []
+                return initSegment + [("firstListedSegment", url)]
+            }
+        }
+        return []
+    }
+
+    private static func resolve(_ value: String, baseURL: URL) -> URL? {
+        guard let uri = try? HLSResolutionPlaylist.resolveURI(value, against: baseURL, variables: [:]),
+              let url = URL(string: uri, encodingInvalidCharacters: false), isProbeURL(url) else { return nil }
+        return url
+    }
+
+    private static func isProbeURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
+              let host = url.host?.lowercased() else { return false }
+        return host == "googlevideo.com" || host.hasSuffix(".googlevideo.com")
+    }
+
+    private final class RequestDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let limit: Int?
+        private let requiresRange: Bool
+        private let independent: Bool
+        private let result: AsyncStream<Result>.Continuation
+        private var data = Data()
+        private var response: HTTPURLResponse?
+        private var connect: TimeInterval = -1
+        private var firstByte: TimeInterval = -1
+        private var bodyLimited = false
+        private var redirected = false
+
+        init(limit: Int?, requiresRange: Bool, independent: Bool, result: AsyncStream<Result>.Continuation) {
+            self.limit = limit
+            self.requiresRange = requiresRange
+            self.independent = independent
+            self.result = result
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            guard let url = request.url, !independent || (!redirected && HLSStartupRequest.isProbeURL(url)) else {
+                completionHandler(nil)
+                return
+            }
+            redirected = true
+            completionHandler(request)
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            self.response = response as? HTTPURLResponse
+            // Refuse an ignored Range response before receiving its potentially large body.
+            if (requiresRange && self.response?.statusCode != 206)
+                || limit.map({ response.expectedContentLength > Int64($0) }) == true {
+                bodyLimited = true
+                completionHandler(.cancel)
+            } else {
+                completionHandler(.allow)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            if let limit, data.count > limit - self.data.count {
+                self.data.append(data.prefix(limit - self.data.count))
+                bodyLimited = true
+                dataTask.cancel()
+            } else {
+                self.data.append(data)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            guard let transaction = metrics.transactionMetrics.last else { return }
+            if let start = transaction.connectStartDate, let end = transaction.connectEndDate {
+                connect = end.timeIntervalSince(start)
+            }
+            if let start = transaction.requestStartDate, let end = transaction.responseStartDate {
+                firstByte = end.timeIntervalSince(start)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            result.yield(.init(
+                data: data, response: response, error: error, connect: connect, firstByte: firstByte, bodyLimited: bodyLimited
+            ))
+            result.finish()
+        }
     }
 }
 

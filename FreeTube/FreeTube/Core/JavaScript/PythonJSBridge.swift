@@ -2,7 +2,7 @@ import Foundation
 import OSLog
 import PythonKit
 
-/// Runs the bundled yt-dlp solver scripts in JavaScriptCore.
+/// Runs the solver scripts supplied by the active yt-dlp archive in JavaScriptCore.
 @available(iOS 17.0, *)
 nonisolated enum PythonJSBridge {
     private static let log = AppLog(subsystem: "com.leshko.freetube", category: "JSBridge")
@@ -16,7 +16,6 @@ nonisolated enum PythonJSBridge {
         guard builtins.checking.__ft_js_bridge_installed__ == nil else { return }
 
         installEvalJSBuiltin(builtins: builtins)
-        try installEJSPackageShim(builtins: builtins)
         try runPython(
             popenAdapterPython.replacingOccurrences(of: "__FAKE_DENO_PATH__", with: "'\(fakeDenoPath)'"),
             builtins: builtins
@@ -87,61 +86,7 @@ nonisolated enum PythonJSBridge {
         """
     }
 
-    // MARK: - 2. yt_dlp_ejs package shim
-
-    private static func installEJSPackageShim(builtins: PythonObject) throws {
-        builtins.__ft_ejs_core_js__ = PythonObject(try EJSResources.core())
-        builtins.__ft_ejs_lib_js__ = PythonObject(try EJSResources.lib())
-        builtins.__ft_ejs_version__ = PythonObject(EJSResources.version)
-        try runPython(ejsPackageShimPython, builtins: builtins)
-    }
-
-    private static let ejsPackageShimPython = """
-    import sys
-    import types
-    import builtins
-
-    # Idempotency: if already installed, just refresh content (in case of version bump).
-    _existing = sys.modules.get('yt_dlp_ejs')
-    if _existing is None or not hasattr(_existing, '_freetube_shim'):
-        _ejs = types.ModuleType('yt_dlp_ejs')
-        _ejs.__path__ = []  # marks it as a package so submodule imports resolve
-        _ejs._freetube_shim = True
-        _ejs.version = builtins.__ft_ejs_version__
-        _ejs.__version__ = builtins.__ft_ejs_version__
-
-        _ejs_yt = types.ModuleType('yt_dlp_ejs.yt')
-        _ejs_yt.__path__ = []
-        _ejs.yt = _ejs_yt
-
-        _ejs_solver = types.ModuleType('yt_dlp_ejs.yt.solver')
-
-        def _core():
-            return builtins.__ft_ejs_core_js__
-
-        def _lib():
-            return builtins.__ft_ejs_lib_js__
-
-        _ejs_solver.core = _core
-        _ejs_solver.lib = _lib
-        _ejs_yt.solver = _ejs_solver
-
-        sys.modules['yt_dlp_ejs'] = _ejs
-        sys.modules['yt_dlp_ejs.yt'] = _ejs_yt
-        sys.modules['yt_dlp_ejs.yt.solver'] = _ejs_solver
-
-    # If yt_dlp.dependencies was imported BEFORE our shim landed, its `yt_dlp_ejs`
-    # attribute was set to `None` by the `except ImportError: yt_dlp_ejs = None` path.
-    # Rebind it so existing `from yt_dlp.dependencies import yt_dlp_ejs as _has_ejs`
-    # readers see truthy on next attribute access. (For modules that already imported
-    # via `from ... import yt_dlp_ejs`, the local name is frozen — but those modules
-    # haven't been loaded yet at this point in our flow.)
-    _yt_dlp_deps = sys.modules.get('yt_dlp.dependencies')
-    if _yt_dlp_deps is not None:
-        _yt_dlp_deps.yt_dlp_ejs = sys.modules['yt_dlp_ejs']
-    """
-
-    // MARK: - 3. DenoJsRuntime info stub
+    // MARK: - 2. DenoJsRuntime info stub
 
     private static let runtimeStubPython = """
     from yt_dlp.utils._jsruntime import DenoJsRuntime, JsRuntimeInfo

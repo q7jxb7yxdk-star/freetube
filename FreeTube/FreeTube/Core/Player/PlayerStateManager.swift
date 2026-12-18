@@ -55,11 +55,47 @@ final class PlayerStateManager {
         case ytDlp = "yt-dlp"
     }
 
+    private nonisolated struct StreamURLs: Hashable, Sendable {
+        let video: URL
+        let audio: URL?
+    }
+
+    private nonisolated struct StreamAudio: Sendable {
+        let url: URL
+        let formatID: String
+        let codec: String?
+    }
+
+    private final class StreamStartup {
+        var didRetryVisionOS = false
+        var usedExtended4KPreparation = false
+        var hlsProbe: (manifest: HLSResolutionPlaylist.VLCManifest, attemptID: String)?
+    }
+
+    private struct StreamAttempts {
+        var urls: Set<StreamURLs> = []
+        var restrictedHLS: Set<StreamURLs> = []
+        var early4KHLSURL: URL?
+        var separateResolutions: Set<Int> = []
+        var comparedAudio = false
+        var usedReservedSD = false
+
+        var combinedCount: Int { urls.count + restrictedHLS.count }
+
+        mutating func beginSeparateResolution(_ resolution: Int) -> Bool {
+            // Reserve 1080p and 720p even when other resolutions use up their allowance.
+            let optionalCount = separateResolutions.count(where: { $0 != 1080 && $0 != 720 })
+            guard resolution == 1080 || resolution == 720 || optionalCount < 3 else { return false }
+            return separateResolutions.insert(resolution).inserted
+        }
+    }
+
     private nonisolated struct StreamCandidate: Sendable {
         enum Kind: String, Sendable {
             case hlsMaster = "HLS master"
             case hls = "HLS"
             case mp4 = "MP4"
+            case separateTracks = "Separate tracks"
         }
 
         let url: URL
@@ -70,8 +106,18 @@ final class PlayerStateManager {
         let width: Int?
         var manifestResolutions: [Int] = []
         var playlist: HLSResolutionPlaylist? = nil
+        var masterRequestID: String? = nil
+        var audio: StreamAudio? = nil
+        var alternateAudio: StreamAudio? = nil
+        var videoCodec: String? = nil
 
+        var audioURL: URL? { audio?.url }
         var resolution: Int? { height.map { min(width ?? $0, $0) } }
+        var urls: StreamURLs { StreamURLs(video: url, audio: audioURL) }
+
+        func offeredResolution(maxHeight: Int?) -> Int {
+            manifestResolutions.last(where: { $0 <= (maxHeight ?? Int.max) }) ?? resolution ?? 0
+        }
     }
 
     private struct HLSPlayback {
@@ -88,6 +134,9 @@ final class PlayerStateManager {
         var manifest: HLSResolutionPlaylist.VLCManifest? = nil
         var resolution: Int? = nil
         var maximumResolution: Int? = nil
+        var audioURL: URL? = nil
+
+        var urls: StreamURLs { StreamURLs(video: url, audio: audioURL) }
     }
 
     private nonisolated struct StartPosition {
@@ -912,7 +961,7 @@ final class PlayerStateManager {
                 guard canRecoverLocalVideo else { return }
                 foregroundVideoResume?.needsManualRetry = false
             }
-            if resume.automaticallyResumes, let url = currentVLCSource?.url, Self.streamURLHasExpired(url) {
+            if resume.automaticallyResumes, let source = currentVLCSource, Self.streamHasExpired(source.urls) {
                 discardForegroundVideoReplacement()
                 retainForegroundPositionForRetry()
                 return
@@ -1099,6 +1148,7 @@ final class PlayerStateManager {
                 )
             } else {
                 started = await self.startVLC(source, selection: selection, continuing: true)
+                if started, source.audioURL != nil { self.activateStream(.separateTracks) }
             }
             if !Task.isCancelled, !started { self.airPlayHandoffFailed = true }
         }
@@ -1356,7 +1406,7 @@ final class PlayerStateManager {
         if resume.isReady, let replacement = resume.replacement,
            stagedVLCPlayback === replacement, replacement.isPaused(at: position) { return false }
         // The regular stream recovery will resolve an expired URL when the user presses Play.
-        if canRecoverStream, Self.streamURLHasExpired(source.url) { return false }
+        if canRecoverStream, Self.streamHasExpired(source.urls) { return false }
 
         discardForegroundVideoReplacement()
         videoResumePreparation = Task { [weak self] in
@@ -1445,7 +1495,7 @@ final class PlayerStateManager {
         guard streamWasPaused || foregroundVideoResume != nil, loadState == .readyToPlay,
               canRecoverStream, streamRecoveryTask == nil else { return false }
         streamWasPaused = false
-        if let url = currentVLCSource?.url, Self.streamURLHasExpired(url) {
+        if let source = currentVLCSource, Self.streamHasExpired(source.urls) {
             recoverPlayback(
                 reason: "stream URL expired", from: foregroundVideoResume?.position,
                 requireBufferedVideo: (vlcPlayback?.displayedVideoFrames ?? 0) > 0
@@ -1485,6 +1535,10 @@ final class PlayerStateManager {
     private static func streamURLHasExpired(_ url: URL) -> Bool {
         guard let expiry = streamURLExpiration(url) else { return false }
         return expiry <= .now
+    }
+
+    private static func streamHasExpired(_ urls: StreamURLs) -> Bool {
+        streamURLHasExpired(urls.video) || urls.audio.map(streamURLHasExpired) == true
     }
 
     private static func streamURLExpiration(_ url: URL) -> Date? {
@@ -1537,7 +1591,9 @@ final class PlayerStateManager {
                     localSource, selection: self.selectedStreamResolution, startAt: StartPosition(seconds: startAt)
                 )
             } else {
-                started = await self.startStreaming(videoID: videoID, startAt: StartPosition(seconds: startAt))
+                started = await self.startStreaming(
+                    videoID: videoID, startAt: StartPosition(seconds: startAt), startup: StreamStartup()
+                )
             }
             guard !Task.isCancelled else { return }
             self.streamRecoveryTask = nil
@@ -1554,7 +1610,8 @@ final class PlayerStateManager {
 
     private func startVLC(
         _ source: VLCSource, selection: Int? = nil, continuing: Bool = false, startAt: StartPosition = .init(),
-        foregroundPreparation: VLCKitPlayback.ForegroundPreparation? = nil
+        foregroundPreparation: VLCKitPlayback.ForegroundPreparation? = nil, startupDiagnosticLabel: String? = nil,
+        preparationTimeout: Duration? = nil, highestStartup: StreamStartup? = nil
     ) async -> Bool {
         guard !Task.isCancelled, stagedVLCPlayback == nil else { return false }
         let preparingForegroundResume = foregroundPreparation != nil
@@ -1566,12 +1623,14 @@ final class PlayerStateManager {
             if let playlist = source.manifest {
                 playback = try VLCKitPlayback(
                     playlistData: playlist.data, bufferedResume: requireBufferedVideo,
-                    foregroundPreparation: foregroundPreparation, allowsPictureInPicture: allowsPictureInPicture
+                    foregroundPreparation: foregroundPreparation, allowsPictureInPicture: allowsPictureInPicture,
+                    startupDiagnosticLabel: startupDiagnosticLabel
                 )
             } else {
                 playback = try VLCKitPlayback(
-                    url: source.url, bufferedResume: requireBufferedVideo, foregroundPreparation: foregroundPreparation,
-                    allowsPictureInPicture: allowsPictureInPicture
+                    url: source.url, audioURL: source.audioURL,
+                    bufferedResume: requireBufferedVideo, foregroundPreparation: foregroundPreparation,
+                    allowsPictureInPicture: allowsPictureInPicture, startupDiagnosticLabel: startupDiagnosticLabel
                 )
             }
         } catch {
@@ -1589,7 +1648,16 @@ final class PlayerStateManager {
                 playback.stop()
             }
         }
-        guard await playback.prepare(), !Task.isCancelled, stagedVLCPlayback === playback else {
+        let timeout = preparationTimeout ?? (source.audioURL != nil && !requireBufferedVideo ? .seconds(6) : .seconds(12))
+        let prepareStartedAt = ContinuousClock.now
+        let prepared = await playback.prepare(timeout: timeout)
+        if !Task.isCancelled, stagedVLCPlayback === playback,
+           let highestStartup, highestStartup.hlsProbe == nil, let manifest = source.manifest,
+           let startupDiagnosticLabel, LogFileWriter.shared.isEnabled, !playback.startupHasSpecificNetworkFailure,
+           !prepared || prepareStartedAt.duration(to: .now) >= .seconds(4) {
+            highestStartup.hlsProbe = (manifest, startupDiagnosticLabel)
+        }
+        guard prepared, !Task.isCancelled, stagedVLCPlayback === playback else {
             logVLCFailure(playback)
             return false
         }
@@ -1719,7 +1787,7 @@ final class PlayerStateManager {
                 let itag = kind == .hlsMaster ? nil : YouTubeMediaDiagnostics.itag(in: currentVLCSource?.url)
                 logPlaybackDiagnostic(file: file, engine: "VLCKit", kind: kind, codecs: codecs,
                                       size: playback.videoSize, itag: itag, accessItag: nil,
-                                      manifest: currentVLCSource?.manifest)
+                                      manifest: currentVLCSource?.manifest, audioURL: currentVLCSource?.audioURL)
             }
         case .tracksChanged:
             syncVLCTracks(playback)
@@ -1768,7 +1836,21 @@ final class PlayerStateManager {
 
     private func handoffToAirPlay(_ source: VLCSource, from playback: VLCKitPlayback) async {
         guard !Task.isCancelled, vlcPlayback === playback else { return }
-        let item = AVPlayerItem(url: source.url)
+        let fallback: StreamCandidate?
+        if source.audioURL != nil {
+            // AVPlayer needs a self-contained source for external playback.
+            fallback = fixedStreamCandidates.first { candidate in
+                candidate.audioURL == nil && !Self.streamHasExpired(candidate.urls)
+                    && (source.maximumResolution.map { (candidate.resolution ?? Int.max) <= $0 } ?? true)
+            }
+            guard fallback != nil else {
+                airPlayHandoffFailed = true
+                return
+            }
+        } else {
+            fallback = nil
+        }
+        let item = AVPlayerItem(url: fallback?.url ?? source.url)
         if activeStreamKind == .hlsMaster {
             applyStreamLimit(selectedStreamResolution ?? source.maximumResolution, to: item)
         }
@@ -1804,6 +1886,7 @@ final class PlayerStateManager {
 
         stopVLCPlayback()
         isAirPlayMode = true
+        if let fallback { activateStream(fallback.kind) }
         isExternalPlaybackActive = player.isExternalPlaybackActive
         syncNativePlaybackState()
         if resume { play() }
@@ -1901,7 +1984,7 @@ final class PlayerStateManager {
 
     private func logPlaybackDiagnostic(
         file: URL, engine: String, kind: StreamCandidate.Kind, codecs: (video: String?, audio: String?),
-        size: CGSize, itag: Int?, accessItag: Int?, manifest: HLSResolutionPlaylist.VLCManifest? = nil
+        size: CGSize, itag: Int?, accessItag: Int?, manifest: HLSResolutionPlaylist.VLCManifest? = nil, audioURL: URL? = nil
     ) {
         guard LogFileWriter.shared.currentLogFileURL == file, let id = currentVideo?.id else { return }
         let path = playbackPathMonitor.currentPath
@@ -1913,10 +1996,10 @@ final class PlayerStateManager {
         let resolution = Self.resolution(of: size).map { "\($0)p" } ?? "unknown"
         let video = codecs.video.flatMap { $0.isEmpty ? nil : $0 } ?? "unknown"
         let audio = codecs.audio.flatMap { $0.isEmpty ? nil : $0 } ?? "unknown"
-        let transport = kind == .mp4 ? "MP4" : "HLS"
-        let videoItag = video == "unknown" ? nil : manifest?.videoItag
-        let audioItag = audio == "unknown" ? nil : manifest?.audioItag
-        let itagSource = videoItag != nil || audioItag != nil ? "manifest" : "unknown"
+        let transport = kind == .hlsMaster ? StreamCandidate.Kind.hls.rawValue : kind.rawValue
+        let videoItag = video == "unknown" ? nil : (audioURL == nil ? manifest?.videoItag : itag)
+        let audioItag = audio == "unknown" ? nil : (manifest?.audioItag ?? YouTubeMediaDiagnostics.itag(in: audioURL))
+        let itagSource = videoItag != nil || audioItag != nil ? (audioURL == nil ? "manifest" : "stream URL") : "unknown"
         let message = "Stream playback: id=\(id) engine=\(engine) transport=\(transport) networkPath=\(network) "
             + "resolution=\(resolution) videoCodec=\(video) audioCodec=\(audio) "
             + "videoItag=\(videoItag.map(String.init) ?? "unknown") audioItag=\(audioItag.map(String.init) ?? "unknown") "
@@ -1957,7 +2040,7 @@ final class PlayerStateManager {
                 exactResolution: resolution, cachedPlaylist: previousHLS.playlist
             )
         } else {
-            var attempted: Set<URL> = []
+            var attempted = StreamAttempts()
             switched = await tryStreams(candidates, maxHeight: nil, attempted: &attempted, limit: 3)
         }
         guard !Task.isCancelled else { return }
@@ -2242,12 +2325,21 @@ final class PlayerStateManager {
     ) async {
         guard !Task.isCancelled else { return }
         let localFile = fileURL ?? DownloadManager.shared.localFile(for: video.id)
-        var started = await startPlayback(videoID: video.id, localFile: localFile, startAt: startAt)
+        let startup = StreamStartup()
+        var started = await startPlayback(
+            videoID: video.id, localFile: localFile, startAt: startAt, startup: startup
+        )
         if !started, startAt.seconds > 0 || (startAt.deviceFallback ?? 0) > 0, !Task.isCancelled {
             log.notice("Could not start playback at the saved position. Retrying from the beginning.")
-            started = await startPlayback(videoID: video.id, localFile: localFile, startAt: StartPosition())
+            started = await startPlayback(
+                videoID: video.id, localFile: localFile, startAt: StartPosition(), startup: startup
+            )
         }
         guard !Task.isCancelled else { return }
+        if let probe = startup.hlsProbe, LogFileWriter.shared.isEnabled {
+            // Let normal playback finish selecting its stream before making diagnostic requests.
+            Task(priority: .utility) { await probe.manifest.probeStartupResources(attemptID: probe.attemptID) }
+        }
         guard started else {
             showPlaybackFailure()
             return
@@ -2272,30 +2364,32 @@ final class PlayerStateManager {
         return target == 0 || abs(actual - target) <= 0.5
     }
 
-    private func startPlayback(videoID: String, localFile: URL?, startAt: StartPosition) async -> Bool {
+    private func startPlayback(
+        videoID: String, localFile: URL?, startAt: StartPosition, startup: StreamStartup
+    ) async -> Bool {
         if let localFile {
             let source = VLCSource(url: localFile)
             if isAirPlayMode { return await startNativeAirPlaySource(source, startAt: startAt) }
             return await startVLC(source, startAt: startAt)
         }
-        return await startStreaming(videoID: videoID, startAt: startAt)
+        return await startStreaming(videoID: videoID, startAt: startAt, startup: startup)
     }
 
-    private func startStreaming(videoID: String, startAt: StartPosition) async -> Bool {
+    private func startStreaming(videoID: String, startAt: StartPosition, startup: StreamStartup) async -> Bool {
         let quality = DownloadManager.shared.currentStreamingQuality
         log.info("Resolving stream quality=\(quality.rawValue, privacy: .public)")
         if currentVideo?.isLive == false || quality == .highest || quality == .p2160 {
-            return await startHighestStream(videoID: videoID, maxHeight: quality.heightCap, startAt: startAt)
+            return await startHighestStream(videoID: videoID, quality: quality, startAt: startAt, startup: startup)
         }
 
         let maxHeight = quality.heightCap
-        var attempted: Set<URL> = []
+        var attempted = StreamAttempts()
         var fixedStreams: [StreamCandidate] = []
 
         for source in StreamSource.allCases {
             guard !Task.isCancelled else { return false }
             let candidates = await streamCandidates(videoID: videoID, source: source)
-            fixedStreams.append(contentsOf: candidates.filter { $0.kind != .hlsMaster })
+            fixedStreams.append(contentsOf: candidates.filter { $0.kind != .hlsMaster && $0.audioURL == nil })
             let masters = candidates.filter { $0.kind == .hlsMaster }
             let limit = source == .ytDlp || source == .ytDlpVisionOS ? 2 : 1
             if await tryStreams(masters, maxHeight: maxHeight, attempted: &attempted, limit: limit, startAt: startAt) {
@@ -2311,7 +2405,9 @@ final class PlayerStateManager {
         return await tryStreams(eligible, maxHeight: maxHeight, attempted: &attempted, limit: 3, startAt: startAt)
     }
 
-    private func streamCandidates(videoID: String, source: StreamSource) async -> [StreamCandidate] {
+    private func streamCandidates(
+        videoID: String, source: StreamSource, deadline: ContinuousClock.Instant? = nil
+    ) async -> [StreamCandidate] {
         let service = VideoService()
         switch source {
         case .ios:
@@ -2326,7 +2422,8 @@ final class PlayerStateManager {
         case .ytDlpVisionOS, .ytDlp:
             do {
                 let media = try await YtDlpInfoService().probe(
-                    url: "https://www.youtube.com/watch?v=\(videoID)", useVisionOSClient: source == .ytDlpVisionOS
+                    url: "https://www.youtube.com/watch?v=\(videoID)", useVisionOSClient: source == .ytDlpVisionOS,
+                    deadline: deadline
                 )
                 let candidates = Self.probedStreams(from: media.formats, source: source)
                 if candidates.isEmpty, !Task.isCancelled {
@@ -2342,17 +2439,23 @@ final class PlayerStateManager {
         }
     }
 
-    private func startHighestStream(videoID: String, maxHeight: Int?, startAt: StartPosition) async -> Bool {
+    private func startHighestStream(
+        videoID: String, quality: VideoQuality, startAt: StartPosition, startup: StreamStartup
+    ) async -> Bool {
+        let maxHeight = quality.heightCap
         let sources = StreamSource.allCases
+        let localVOD = currentVideo?.isLive == false && !isAirPlayMode
+        let highestStartup = quality == .highest && localVOD && streamRecoveryTask == nil ? startup : nil
+        let preload4K = highestStartup != nil
         let (results, continuation) = AsyncStream<(StreamSource?, [StreamCandidate])>.makeStream()
         let lookups = sources.filter { $0 != .ytDlp }.map { source in
             Task { @MainActor in
-                let candidates = await self.inspectStreamCandidates(videoID: videoID, source: source)
+                let candidates = await self.inspectStreamCandidates(videoID: videoID, source: source, preload4K: preload4K)
                 guard !Task.isCancelled else { return }
                 continuation.yield((source, candidates))
                 if source == .ytDlpVisionOS {
                     let fallback = candidates.contains { $0.kind == .hlsMaster }
-                        ? [] : await self.inspectStreamCandidates(videoID: videoID, source: .ytDlp)
+                        ? [] : await self.inspectStreamCandidates(videoID: videoID, source: .ytDlp, preload4K: preload4K)
                     guard !Task.isCancelled else { return }
                     continuation.yield((.ytDlp, fallback))
                 }
@@ -2360,6 +2463,9 @@ final class PlayerStateManager {
         }
         let comparisonDeadline = Task {
             try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            continuation.yield((nil, []))
+            try? await Task.sleep(for: .seconds(4))
             if !Task.isCancelled { continuation.yield((nil, [])) }
         }
         defer {
@@ -2370,66 +2476,179 @@ final class PlayerStateManager {
 
         var iterator = results.makeAsyncIterator()
         var received: [StreamSource: [StreamCandidate]] = [:]
-        var attempted: Set<URL> = []
-        var comparisonExpired = false
-        // Start comparing after five seconds if any candidates are ready. The yt-dlp probe
-        // shares a worker with downloads, so it may still be waiting by then.
+        var attempted = StreamAttempts()
+        var elapsedDeadlines = 0
+        // Give outstanding VOD lookups a little longer when only SD is ready.
         while received.count < sources.count, let (source, candidates) = await iterator.next() {
             if let source {
                 received[source] = candidates
+                if let highestStartup, attempted.early4KHLSURL == nil, !Task.isCancelled,
+                   let candidate = candidates.first(where: { candidate in
+                       guard let playlist = candidate.playlist, playlist.resolutions.first == 2160 else { return false }
+                       return playlist.vlcPlaybackManifest(resolution: 2160) != nil
+                   }) {
+                    attempted.early4KHLSURL = candidate.url
+                    let fixed = sources.flatMap { received[$0] ?? [] }.filter { $0.kind != .hlsMaster }
+                    fixedStreamCandidates = Self.rankStreams(fixed, maxHeight: nil)
+                    log.info("Highest: preparing verified 2160p HLS early; sources collected=\(received.count, privacy: .public)/\(sources.count, privacy: .public)")
+                    if await tryVLCHLS(
+                        candidate, maxHeight: maxHeight, selection: nil, minimumResolution: 2160,
+                        startAt: startAt, highestStartup: highestStartup
+                    ) {
+                        return true
+                    }
+                    guard !Task.isCancelled else { return false }
+                }
             } else {
-                comparisonExpired = true
+                elapsedDeadlines += 1
             }
-            if comparisonExpired, received.values.contains(where: { !$0.isEmpty }) { break }
+            guard elapsedDeadlines > 0 else { continue }
+            if quality == .highest, elapsedDeadlines > 1 { break }
+            let ranked = Self.rankStreams(received.values.flatMap { $0 }, maxHeight: maxHeight)
+            if let best = ranked.first {
+                let resolution = best.offeredResolution(maxHeight: maxHeight)
+                if elapsedDeadlines > 1 || currentVideo?.isLive != false || isAirPlayMode
+                    || resolution >= min(480, maxHeight ?? 480) { break }
+            }
         }
 
+        var probedFallback = false
         while !Task.isCancelled {
             let available = sources.flatMap { received[$0] ?? [] }
             let ranked = Self.rankStreams(available, maxHeight: maxHeight)
             fixedStreamCandidates = Self.rankStreams(available.filter { $0.kind != .hlsMaster }, maxHeight: nil)
+            let waitingForLookups = received.count < sources.count && elapsedDeadlines < 2
+            let needsFallbackProbe = !probedFallback
+                && received[.ytDlpVisionOS]?.contains(where: { $0.kind == .hlsMaster }) == true
+                && received[.ytDlp]?.isEmpty == true
+            let canRetryVisionOS = quality == .highest && !startup.didRetryVisionOS
+            let deferSD = canRetryVisionOS
+                || (localVOD && (maxHeight ?? Int.max) > 360 && (waitingForLookups || needsFallbackProbe))
             if await tryStreams(
-                ranked, maxHeight: maxHeight, attempted: &attempted, limit: 8 - attempted.count,
-                preferHighestHLS: true, startAt: startAt
+                ranked, maxHeight: maxHeight, attempted: &attempted,
+                limit: max(0, 8 - attempted.combinedCount),
+                preferHighestHLS: true, deferSD: deferSD, startAt: startAt, highestStartup: highestStartup
             ) {
                 return true
             }
-            guard attempted.count < 8, received.count < sources.count,
-                  let (source, candidates) = await iterator.next() else { break }
-            if let source { received[source] = candidates }
+            guard !Task.isCancelled else { return false }
+            if needsFallbackProbe, !waitingForLookups {
+                // An advertised visionOS playlist can still fail preparation on this device.
+                probedFallback = true
+                received[.ytDlp] = await inspectStreamCandidates(videoID: videoID, source: .ytDlp, preload4K: preload4K)
+                continue
+            }
+            if canRetryVisionOS, !waitingForLookups {
+                startup.didRetryVisionOS = true
+                if let refreshed = await retryVisionOSHLS(videoID: videoID), !Task.isCancelled {
+                    // A fresh playlist can use the same URL as the one previously rejected.
+                    var retryAttempts = StreamAttempts()
+                    if await tryStreams(
+                        [refreshed], maxHeight: maxHeight, attempted: &retryAttempts, limit: 1,
+                        preferHighestHLS: true, deferSD: true, startAt: startAt, highestStartup: highestStartup
+                    ) {
+                        return true
+                    }
+                    if !Task.isCancelled { log.notice("Refreshed visionOS HLS could not start above 360p; using existing fallback candidates") }
+                }
+                continue
+            }
+            guard received.count < sources.count, let (source, candidates) = await iterator.next() else {
+                let unrestrictedHLS = ranked.filter { attempted.restrictedHLS.contains($0.urls) }
+                return await tryStreams(
+                    unrestrictedHLS, maxHeight: maxHeight, attempted: &attempted,
+                    limit: 1, preferHighestHLS: true, startAt: startAt, highestStartup: highestStartup
+                )
+            }
+            if let source {
+                received[source] = candidates
+            } else {
+                elapsedDeadlines += 1
+            }
+        }
+        return false
+    }
+
+    private func retryVisionOSHLS(videoID: String) async -> StreamCandidate? {
+        log.info("Highest: retrying visionOS HLS before falling back to 360p (4s lookup limit)")
+        let deadline = ContinuousClock.now + .seconds(4)
+        let (results, continuation) = AsyncStream<StreamCandidate>.makeStream()
+        let lookup = Task { @MainActor in
+            let candidates = await self.streamCandidates(videoID: videoID, source: .ytDlpVisionOS, deadline: deadline)
+            guard !Task.isCancelled else { return }
+            let masters = Self.rankStreams(candidates.filter { $0.kind == .hlsMaster }, maxHeight: nil)
+            for var candidate in masters {
+                guard !Task.isCancelled, ContinuousClock.now < deadline else { return }
+                let requestID = LogFileWriter.shared.isEnabled ? String(UUID().uuidString.prefix(8)) : nil
+                guard let playlist = await self.inspectHLSPlaylist(at: candidate.url, diagnosticID: requestID),
+                      playlist.resolutions.contains(where: { $0 > 360 }) else { continue }
+                guard !Task.isCancelled, ContinuousClock.now < deadline else { return }
+                candidate.playlist = playlist
+                candidate.manifestResolutions = playlist.resolutions.sorted()
+                candidate.masterRequestID = requestID
+                continuation.yield(candidate)
+                continuation.finish()
+                return
+            }
+            continuation.finish()
+        }
+        let timer = Task {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            if !Task.isCancelled { continuation.finish() }
+        }
+        defer {
+            lookup.cancel()
+            timer.cancel()
+            continuation.finish()
         }
 
-        // An advertised visionOS playlist can still fail preparation on this device.
-        guard !Task.isCancelled, received[.ytDlpVisionOS]?.contains(where: { $0.kind == .hlsMaster }) == true else { return false }
-        let candidates = await inspectStreamCandidates(videoID: videoID, source: .ytDlp)
-        guard !Task.isCancelled else { return false }
-        let fallback = Self.rankStreams(candidates, maxHeight: maxHeight)
-        fixedStreamCandidates.append(contentsOf: fallback.filter { $0.kind != .hlsMaster })
-        fixedStreamCandidates.sort { ($0.resolution ?? 0) > ($1.resolution ?? 0) }
-        return await tryStreams(
-            fallback, maxHeight: maxHeight, attempted: &attempted, limit: 3, preferHighestHLS: true, startAt: startAt
-        )
+        // Python work that has already started cannot be preempted. The deadline
+        // limits playback's wait even when the shared worker is busy.
+        var iterator = results.makeAsyncIterator()
+        let candidate = await iterator.next()
+        guard !Task.isCancelled else { return nil }
+        if let candidate {
+            log.info("Highest: visionOS HLS retry found up to \(candidate.offeredResolution(maxHeight: nil), privacy: .public)p")
+        } else if ContinuousClock.now >= deadline {
+            log.notice("Highest: visionOS HLS retry timed out; using existing fallback candidates")
+        } else {
+            log.info("Highest: visionOS HLS retry returned no playlist above 360p")
+        }
+        return candidate
     }
 
     private static func rankStreams(_ candidates: [StreamCandidate], maxHeight: Int?) -> [StreamCandidate] {
         let cap = maxHeight ?? Int.max
         return candidates.filter { $0.kind == .hlsMaster || ($0.height ?? Int.max) <= cap }.sorted { lhs, rhs in
-            let lhsResolution = lhs.manifestResolutions.last(where: { $0 <= cap }) ?? lhs.resolution ?? 0
-            let rhsResolution = rhs.manifestResolutions.last(where: { $0 <= cap }) ?? rhs.resolution ?? 0
+            let lhsResolution = lhs.offeredResolution(maxHeight: maxHeight)
+            let rhsResolution = rhs.offeredResolution(maxHeight: maxHeight)
             if lhsResolution != rhsResolution { return lhsResolution > rhsResolution }
+            if (lhs.audioURL == nil) != (rhs.audioURL == nil) { return lhs.audioURL == nil }
             return lhs.kind == .hlsMaster && rhs.kind != .hlsMaster
         }
     }
 
-    private func inspectStreamCandidates(videoID: String, source: StreamSource) async -> [StreamCandidate] {
+    private func inspectStreamCandidates(
+        videoID: String, source: StreamSource, preload4K: Bool = false
+    ) async -> [StreamCandidate] {
         var candidates = await streamCandidates(videoID: videoID, source: source)
+        if currentVideo?.isLive != false || isAirPlayMode {
+            candidates.removeAll { $0.audioURL != nil }
+        }
+        var triedPreloading4K = false
         for index in candidates.indices where candidates[index].kind == .hlsMaster {
             guard !Task.isCancelled else { return [] }
-            if candidates[index].manifestResolutions.isEmpty {
+            let needsResolutionLookup = candidates[index].manifestResolutions.isEmpty
+            let shouldPreload = preload4K && !triedPreloading4K && candidates[index].manifestResolutions.last == 2160
+            if shouldPreload { triedPreloading4K = true }
+            if needsResolutionLookup || shouldPreload {
                 let url = candidates[index].url
-                if let playlist = await inspectHLSPlaylist(at: url), !playlist.resolutions.isEmpty {
+                let requestID = preload4K && LogFileWriter.shared.isEnabled ? String(UUID().uuidString.prefix(8)) : nil
+                if let playlist = await inspectHLSPlaylist(at: url, diagnosticID: requestID), !playlist.resolutions.isEmpty {
                     candidates[index].playlist = playlist
                     candidates[index].manifestResolutions = Array(playlist.resolutions.reversed())
-                } else if !Task.isCancelled {
+                    candidates[index].masterRequestID = requestID
+                } else if needsResolutionLookup, !Task.isCancelled {
                     candidates[index].manifestResolutions = await hlsResolutions(at: url)
                 }
             }
@@ -2437,12 +2656,16 @@ final class PlayerStateManager {
             let label = candidates[index].manifestResolutions.map { "\($0)p" }.joined(separator: ", ")
             log.info("HLS resolutions from \(source.rawValue, privacy: .public): \(label.isEmpty ? "unknown" : label, privacy: .public)")
         }
+        let paired = Set(candidates.filter { $0.audioURL != nil }.compactMap(\.resolution)).sorted(by: >)
+        let combinedCount = candidates.count(where: { $0.audioURL == nil })
+        let heights = paired.map { "\($0)p" }.joined(separator: ", ")
+        log.info("Stream candidates from \(source.rawValue, privacy: .public): combined=\(combinedCount, privacy: .public) separate=\(heights.isEmpty ? "none" : heights, privacy: .public)")
         return candidates
     }
 
-    private func inspectHLSPlaylist(at url: URL) async -> HLSResolutionPlaylist? {
+    private func inspectHLSPlaylist(at url: URL, diagnosticID: String? = nil) async -> HLSResolutionPlaylist? {
         await withTaskGroup(of: HLSResolutionPlaylist?.self) { group in
-            group.addTask { try? await HLSResolutionPlaylist.load(from: url) }
+            group.addTask { try? await HLSResolutionPlaylist.load(from: url, diagnosticID: diagnosticID) }
             group.addTask {
                 try? await Task.sleep(for: .seconds(2))
                 return nil
@@ -2479,22 +2702,80 @@ final class PlayerStateManager {
     }
 
     private func tryStreams(
-        _ candidates: [StreamCandidate], maxHeight: Int?, attempted: inout Set<URL>, limit: Int,
-        preferHighestHLS: Bool = false, startAt: StartPosition = .init()
+        _ candidates: [StreamCandidate], maxHeight: Int?, attempted: inout StreamAttempts, limit: Int,
+        preferHighestHLS: Bool = false, deferSD: Bool = false, startAt: StartPosition = .init(),
+        highestStartup: StreamStartup? = nil
     ) async -> Bool {
         var remaining = limit
+        let hasUntriedHD = candidates.contains { candidate in
+            if candidate.kind == .hlsMaster {
+                let cap = maxHeight ?? Int.max
+                return !attempted.restrictedHLS.contains(candidate.urls)
+                    && candidate.manifestResolutions.contains { ($0 == 1080 || $0 == 720) && $0 <= cap }
+            }
+            guard let resolution = candidate.resolution, resolution == 1080 || resolution == 720 else { return false }
+            if candidate.audioURL != nil { return !attempted.separateResolutions.contains(resolution) }
+            return !attempted.urls.contains(candidate.urls)
+        }
+        let restrictHLS = deferSD || hasUntriedHD
         for candidate in candidates {
-            guard remaining > 0, !Task.isCancelled else { return false }
-            if streamRecoveryTask != nil, Self.streamURLHasExpired(candidate.url) { continue }
-            guard attempted.insert(candidate.url).inserted else { continue }
-            remaining -= 1
+            guard !Task.isCancelled else { return false }
+            let resolution = candidate.offeredResolution(maxHeight: maxHeight)
+            if deferSD, resolution <= 360 { continue }
+            if (streamRecoveryTask != nil || candidate.audioURL != nil), Self.streamHasExpired(candidate.urls) {
+                log.info("Skipping expired stream: \(self.streamLabel(candidate), privacy: .public)")
+                continue
+            }
+            if candidate.audioURL != nil {
+                guard currentVideo?.isLive == false, !isAirPlayMode,
+                      attempted.beginSeparateResolution(resolution) else { continue }
+                if await tryVLCCandidate(candidate, maxHeight: maxHeight, startAt: startAt) { return true }
+                guard !Task.isCancelled else { return false }
+                if !attempted.comparedAudio, let alternate = candidate.alternateAudio {
+                    var comparison = candidate
+                    comparison.audio = alternate
+                    if !Self.streamHasExpired(comparison.urls) {
+                        attempted.comparedAudio = true
+                        log.info("Retrying same video format \(candidate.formatID, privacy: .public) with audio \(alternate.formatID, privacy: .public)")
+                        if await tryVLCCandidate(comparison, maxHeight: maxHeight, startAt: startAt) { return true }
+                    }
+                }
+                continue
+            }
+            let isSDMP4 = candidate.kind == .mp4 && resolution <= 360
+            let excludedHLSResolution = attempted.early4KHLSURL == candidate.url ? 2160 : nil
+            let useReservedSD = remaining == 0 && preferHighestHLS && isSDMP4 && !attempted.usedReservedSD
+                && currentVideo?.isLive == false && !isAirPlayMode
+            guard remaining > 0 || useReservedSD else { continue }
+            if candidate.kind == .hlsMaster, restrictHLS, currentVideo?.isLive == false, !isAirPlayMode {
+                guard resolution > 360, attempted.restrictedHLS.insert(candidate.urls).inserted else { continue }
+                remaining -= 1
+                if await tryVLCHLS(
+                    candidate, maxHeight: maxHeight, selection: nil, minimumResolution: 361,
+                    startAt: startAt, highestStartup: highestStartup, excludedHLSResolution: excludedHLSResolution
+                ) {
+                    return true
+                }
+                continue
+            }
+            guard attempted.urls.insert(candidate.urls).inserted else { continue }
+            if useReservedSD { attempted.usedReservedSD = true } else { remaining -= 1 }
 
             if currentVideo?.isLive == false {
                 if isAirPlayMode {
                     let source = VLCSource(url: candidate.url, maximumResolution: maxHeight)
                     if await startNativeAirPlaySource(source, candidate: candidate, startAt: startAt) { return true }
-                } else if await tryVLCCandidate(candidate, maxHeight: maxHeight, startAt: startAt) {
-                    return true
+                } else {
+                    if isSDMP4 {
+                        let tried = attempted.separateResolutions.sorted(by: >).map(String.init).joined(separator: ",")
+                        let offered = Set(candidates.filter { $0.audioURL != nil }.compactMap(\.resolution))
+                        let unavailable = [1080, 720].filter { !offered.contains($0) }.map(String.init).joined(separator: ",")
+                        log.info("Trying SD MP4: separate-track resolutions tried=\(tried.isEmpty ? "none" : tried, privacy: .public) 1080p/720p unavailable or capped=\(unavailable.isEmpty ? "none" : unavailable, privacy: .public)")
+                    }
+                    if await tryVLCCandidate(
+                        candidate, maxHeight: maxHeight, startAt: startAt,
+                        highestStartup: highestStartup, excludedHLSResolution: excludedHLSResolution
+                    ) { return true }
                 }
                 continue
             }
@@ -2553,43 +2834,130 @@ final class PlayerStateManager {
 
     private func tryVLCCandidate(
         _ candidate: StreamCandidate, maxHeight: Int?, selection: Int? = nil, continuing: Bool = false,
-        startAt: StartPosition = .init()
+        startAt: StartPosition = .init(), highestStartup: StreamStartup? = nil, excludedHLSResolution: Int? = nil
     ) async -> Bool {
         if candidate.kind == .hlsMaster {
             return await tryVLCHLS(
-                candidate, maxHeight: maxHeight, selection: selection, continuing: continuing, startAt: startAt
+                candidate, maxHeight: maxHeight, selection: selection, continuing: continuing,
+                startAt: startAt, highestStartup: highestStartup, excludedHLSResolution: excludedHLSResolution
             )
         }
-        let source = VLCSource(url: candidate.url, resolution: selection, maximumResolution: maxHeight)
-        guard await startVLC(source, selection: selection, continuing: continuing, startAt: startAt) else { return false }
+        let label = streamLabel(candidate)
+        if candidate.audioURL != nil, Self.streamHasExpired(candidate.urls) {
+            log.notice("VLCKit stream expired: \(label, privacy: .public)")
+            return false
+        }
+        let attemptID = String(UUID().uuidString.prefix(8))
+        let diagnosticLabel = "attempt=\(attemptID) \(label)"
+        log.info("Trying VLCKit stream: \(diagnosticLabel, privacy: .public)")
+        let expectedResolution = selection ?? (candidate.audioURL == nil ? nil : candidate.resolution)
+        let source = VLCSource(
+            url: candidate.url, resolution: expectedResolution, maximumResolution: maxHeight, audioURL: candidate.audioURL
+        )
+        guard await startVLC(
+            source, selection: selection, continuing: continuing, startAt: startAt,
+            startupDiagnosticLabel: attemptID
+        ) else {
+            if !Task.isCancelled {
+                log.notice("VLCKit stream rejected: \(diagnosticLabel, privacy: .public)")
+                if let audio = candidate.audio, LogFileWriter.shared.isEnabled {
+                    let video = candidate.url
+                    let videoID = candidate.formatID
+                    Task {
+                        let config = URLSessionConfiguration.ephemeral
+                        config.timeoutIntervalForRequest = 3
+                        config.timeoutIntervalForResource = 4
+                        config.httpShouldSetCookies = false
+                        config.urlCredentialStorage = nil
+                        let session = URLSession(configuration: config)
+                        defer { session.invalidateAndCancel() }
+                        async let videoStatus = Self.streamResponseStatus(video, session: session)
+                        async let audioStatus = Self.streamResponseStatus(audio.url, session: session)
+                        let (videoResult, audioResult) = await (videoStatus, audioStatus)
+                        self.log.info("VLCKit range probe attempt=\(attemptID, privacy: .public) video=\(videoID, privacy: .public) \(videoResult, privacy: .public) audio=\(audio.formatID, privacy: .public) \(audioResult, privacy: .public)")
+                    }
+                }
+            }
+            return false
+        }
+        log.info("Selected VLCKit stream: \(diagnosticLabel, privacy: .public)")
         activateStream(candidate.kind)
         return true
     }
 
+    private nonisolated static func streamResponseStatus(_ url: URL, session: URLSession) async -> String {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
+              host == "googlevideo.com" || host.hasSuffix(".googlevideo.com") else { return "not a YouTube media URL" }
+        var request = URLRequest(url: url)
+        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            // Fetch headers only. A server can ignore the Range header and return the full media.
+            bytes.task.cancel()
+            guard let http = response as? HTTPURLResponse else { return "non-HTTP response" }
+            let mime = http.mimeType?.lowercased() ?? ""
+            let kind = mime.hasPrefix("video/") ? "video" : mime.hasPrefix("audio/") ? "audio" : "other"
+            return "HTTP \(http.statusCode) type=\(kind)"
+        } catch let error as URLError {
+            return "URL error \(error.code.rawValue)"
+        } catch {
+            return "request failed"
+        }
+    }
+
     private func tryVLCHLS(
         _ candidate: StreamCandidate, maxHeight: Int?, selection: Int?,
-        cachedPlaylist: HLSResolutionPlaylist? = nil, continuing: Bool = false, startAt: StartPosition = .init()
+        cachedPlaylist: HLSResolutionPlaylist? = nil, continuing: Bool = false, minimumResolution: Int? = nil,
+        startAt: StartPosition = .init(), highestStartup: StreamStartup? = nil, excludedHLSResolution: Int? = nil
     ) async -> Bool {
         var playlist = cachedPlaylist ?? candidate.playlist
-        if playlist == nil { playlist = try? await HLSResolutionPlaylist.load(from: candidate.url) }
+        var masterRequestID = candidate.masterRequestID
+        if playlist == nil {
+            if LogFileWriter.shared.isEnabled, selection == 2160 || candidate.manifestResolutions.contains(2160) {
+                masterRequestID = String(UUID().uuidString.prefix(8))
+            }
+            playlist = try? await HLSResolutionPlaylist.load(from: candidate.url, diagnosticID: masterRequestID)
+        }
         guard !Task.isCancelled else { return false }
 
-        let eligible = playlist?.resolutions.filter { $0 <= (maxHeight ?? Int.max) } ?? []
-        let attempts = selection.map { [$0] } ?? Array(eligible.prefix(3))
-        for resolution in attempts {
+        var activeCandidate = candidate
+        activeCandidate.masterRequestID = masterRequestID
+        let eligible = playlist?.resolutions.filter { $0 <= (maxHeight ?? Int.max) && $0 >= (minimumResolution ?? 0) } ?? []
+        let attempts = selection.map { [$0] } ?? eligible.enumerated().compactMap { index, resolution in
+            index < 3 || (minimumResolution != nil && (resolution == 1080 || resolution == 720)) ? resolution : nil
+        }
+        for resolution in attempts where resolution != excludedHLSResolution {
             for codec in [HLSResolutionPlaylist.VLCCodecSelection.vp9, .other] {
                 guard !Task.isCancelled else { return false }
                 guard let manifest = playlist?.vlcPlaybackManifest(resolution: resolution, codec: codec) else { continue }
+                let isFirst4K = resolution == 2160 && highestStartup?.usedExtended4KPreparation == false
+                if isFirst4K { highestStartup?.usedExtended4KPreparation = true }
+                let shortPreparation = minimumResolution != nil && !requiresBufferedStreamRecovery
+                let preparationSeconds = shortPreparation ? (isFirst4K ? 10 : 6) : 12
+                let attemptID = resolution == 2160 ? String(UUID().uuidString.prefix(8)) : nil
                 let source = VLCSource(url: candidate.url, manifest: manifest, resolution: resolution, maximumResolution: maxHeight)
-                log.info("Trying VLCKit HLS resolution=\(resolution, privacy: .public)p codec=\(codec.rawValue, privacy: .public)")
-                if await startVLC(source, selection: selection, continuing: continuing, startAt: startAt) {
-                    activateStream(.hlsMaster, hls: HLSPlayback(candidate: candidate, playlist: playlist, loader: nil, resolution: resolution))
+                log.info("""
+                    Trying VLCKit HLS resolution=\(resolution, privacy: .public)p codec=\(codec.rawValue, privacy: .public) \
+                    source=\(candidate.source.rawValue, privacy: .public) attempt=\(attemptID ?? "untracked", privacy: .public) \
+                    masterRequest=\(masterRequestID ?? "untracked", privacy: .public) preparationLimit=\(preparationSeconds, privacy: .public)s
+                    """)
+                let started = await startVLC(
+                    source, selection: selection, continuing: continuing, startAt: startAt,
+                    startupDiagnosticLabel: attemptID, preparationTimeout: .seconds(preparationSeconds),
+                    highestStartup: highestStartup
+                )
+                if started {
+                    if let attemptID { log.info("Selected VLCKit 2160p HLS attempt=\(attemptID, privacy: .public)") }
+                    activateStream(.hlsMaster, hls: HLSPlayback(candidate: activeCandidate, playlist: playlist, loader: nil, resolution: resolution))
                     return true
+                }
+                if let attemptID, !Task.isCancelled {
+                    log.notice("VLCKit 2160p HLS rejected attempt=\(attemptID, privacy: .public)")
                 }
             }
         }
 
-        guard selection == nil, !Task.isCancelled else { return false }
+        guard selection == nil, minimumResolution == nil, !Task.isCancelled else { return false }
         for codec in [HLSResolutionPlaylist.VLCCodecSelection.preferVP9, .all] {
             guard !Task.isCancelled else { return false }
             let manifest = codec == .preferVP9 || maxHeight != nil
@@ -2598,7 +2966,7 @@ final class PlayerStateManager {
             guard manifest != nil || (codec == .all && maxHeight == nil) else { continue }
             let source = VLCSource(url: candidate.url, manifest: manifest, maximumResolution: maxHeight)
             if await startVLC(source, continuing: continuing, startAt: startAt) {
-                activateStream(.hlsMaster, hls: HLSPlayback(candidate: candidate, playlist: playlist, loader: nil, resolution: nil))
+                activateStream(.hlsMaster, hls: HLSPlayback(candidate: activeCandidate, playlist: playlist, loader: nil, resolution: nil))
                 return true
             }
         }
@@ -2658,7 +3026,9 @@ final class PlayerStateManager {
 
     private func streamLabel(_ candidate: StreamCandidate) -> String {
         let offered = (candidate.manifestResolutions.last ?? candidate.resolution).map { "\($0)p" } ?? "unknown"
-        return "\(candidate.source.rawValue) \(candidate.kind.rawValue) format=\(candidate.formatID) offeredMax=\(offered)"
+        let base = "\(candidate.source.rawValue) \(candidate.kind.rawValue) format=\(candidate.formatID) offeredMax=\(offered)"
+        guard let audio = candidate.audio else { return base }
+        return "\(base) videoCodec=\(candidate.videoCodec ?? "unknown") audioFormat=\(audio.formatID) audioCodec=\(audio.codec ?? "unknown")"
     }
 
     /// Wait for preparation before requesting playback so a timed-out item cannot write to history.
@@ -2706,9 +3076,32 @@ final class PlayerStateManager {
             $0.containsBothTracks && $0.url != nil && $0.mimeType.lowercased().contains("mp4")
         }
         .compactMap { format in
-            format.url.map { StreamCandidate(url: $0, source: source, formatID: format.id, kind: .mp4, height: format.height, width: format.width) }
+            format.url.map { url in
+                let itag = YouTubeMediaDiagnostics.itag(in: url)
+                return StreamCandidate(
+                    url: url, source: source, formatID: itag.map(String.init) ?? format.id, kind: .mp4,
+                    height: format.height ?? (itag == 18 ? 360 : nil),
+                    width: format.width ?? (itag == 18 ? 640 : nil)
+                )
+            }
         }
-        return [manifest].compactMap { $0 } + progressive
+        let direct = formats.filter { $0.url?.scheme?.lowercased() == "https" && $0.url?.host != nil }
+        let audio = direct.filter { $0.isAudioOnly && $0.mimeType.lowercased().hasPrefix("audio/mp4") }
+            .max { ($0.bitrate ?? 0) < ($1.bitrate ?? 0) }
+        let separate = direct.compactMap { format -> StreamCandidate? in
+            guard let audio, let audioURL = audio.url, let url = format.url, format.isVideoOnly,
+                  let height = format.height, height > 0 else { return nil }
+            let mime = format.mimeType.lowercased()
+            guard mime.hasPrefix("video/mp4") || mime.hasPrefix("video/webm") else { return nil }
+            let videoID = YouTubeMediaDiagnostics.itag(in: url).map(String.init) ?? format.id
+            let audioID = YouTubeMediaDiagnostics.itag(in: audioURL).map(String.init) ?? audio.id
+            return StreamCandidate(
+                url: url, source: source, formatID: videoID, kind: .separateTracks,
+                height: height, width: format.width,
+                audio: StreamAudio(url: audioURL, formatID: audioID, codec: audio.mimeType), videoCodec: format.mimeType
+            )
+        }
+        return [manifest].compactMap { $0 } + progressive + separate
     }
 
     private static func probedStreams(from formats: [RemoteFormat], source: StreamSource) -> [StreamCandidate] {
@@ -2744,7 +3137,28 @@ final class PlayerStateManager {
         .compactMap { format in
             format.url.map { StreamCandidate(url: $0, source: source, formatID: format.id, kind: .mp4, height: format.height, width: format.width) }
         }
-        return hls + mp4
+        let direct = playable.filter { $0.protocolKind == .https }
+        let audioFormats = direct.filter { format in
+            format.isAudioOnly && format.ext.lowercased() == "m4a"
+                && (format.acodec?.lowercased().hasPrefix("mp4a") == true || format.acodec?.lowercased() == "aac")
+        }
+        let audio = audioFormats.max { ($0.abr ?? $0.tbr ?? 0) < ($1.abr ?? $1.tbr ?? 0) }
+        let alternateAudio = audioFormats.first(where: { $0.id == "140" }).flatMap { format in
+            format.url.map { StreamAudio(url: $0, formatID: format.id, codec: format.acodec) }
+        }
+        let separate = direct.compactMap { format -> StreamCandidate? in
+            guard let audio, let audioURL = audio.url, let url = format.url, format.isVideoOnly,
+                  let height = format.height, height > 0, ["mp4", "webm"].contains(format.ext.lowercased())
+            else { return nil }
+            return StreamCandidate(
+                url: url, source: source, formatID: format.id, kind: .separateTracks,
+                height: height, width: format.width,
+                audio: StreamAudio(url: audioURL, formatID: audio.id, codec: audio.acodec),
+                alternateAudio: audio.id == "140-drc" && alternateAudio?.url != audioURL ? alternateAudio : nil,
+                videoCodec: format.vcodec
+            )
+        }
+        return hls + mp4 + separate
     }
 
     /// Fetches `MoreVideoInfosResponse` for the current video and appends the recommended videos to

@@ -3,6 +3,110 @@ import OSLog
 import UIKit
 import VLCKit
 
+private nonisolated final class VLCStartupLogger: NSObject, VLCLogging, @unchecked Sendable {
+    var level: VLCLogLevel
+    private let lock = NSLock()
+    private var counts: [String: Int] = [:]
+    private var suppressed = 0
+    private var active = true
+    private var specificNetworkFailure = false
+    private let startedAt = ContinuousClock.now
+    private let label: String
+    private let logger = Logger(subsystem: "com.leshko.freetube", category: "VLCStartup")
+
+    init(label: String, level: VLCLogLevel) {
+        self.label = label
+        self.level = level
+    }
+
+    func handleMessage(_ message: String, logLevel: VLCLogLevel, context: VLCLogContext?) {
+        lock.lock()
+        let isActive = active
+        lock.unlock()
+        guard isActive else { return }
+
+        let value = message.lowercased()
+        let module = context?.module.lowercased()
+        let knownModules: Set<String> = ["avcodec", "videotoolbox", "vpx", "dav1d", "faad", "mp4", "mkv", "http", "access", "adaptive", "hls", "http2", "tls", "gnutls"]
+        let reportedModule = module.flatMap { knownModules.contains($0) ? $0 : nil } ?? "other"
+        let category: String
+        if context?.objectType == "decoder" || value.contains("decoder") || value.contains("decode") || value.contains("codec") {
+            category = "decoder"
+        } else if context?.objectType == "demux" || value.contains("demux") {
+            category = "demux"
+        } else if context?.objectType == "access" || ["http", "http2", "tls", "gnutls"].contains(reportedModule)
+            || value.contains("http") || value.contains("connection") || value.contains("access") {
+            category = "network"
+        } else if reportedModule == "hls" || reportedModule == "adaptive" {
+            category = "hls"
+        } else if value.contains("audio") {
+            category = "audio"
+        } else if value.contains("video") {
+            category = "video"
+        } else {
+            category = "other"
+        }
+        let detail: String
+        if value.contains("403 forbidden") || value.contains("error 403") || value.contains("status 403") { detail = "http_403" }
+        else if value.contains("404 not found") || value.contains("error 404") || value.contains("status 404") { detail = "http_404" }
+        else if value.contains("429 too many") || value.contains("status 429") { detail = "http_429" }
+        else if value.contains("503 service unavailable") || value.contains("status 503") { detail = "http_503" }
+        else if value.contains("timed out") || value.contains("timeout") { detail = "timeout" }
+        else if value.contains("resolve host") || value.contains("dns") || value.contains("name resolution") { detail = "dns" }
+        else if value.contains("certificate") { detail = "certificate" }
+        else if value.contains("tls") || value.contains("ssl") { detail = "tls" }
+        else if value.contains("retry") || value.contains("reconnect") { detail = "retry" }
+        else if value.contains("initialization segment") || value.contains("initialisation segment") { detail = "initialization_segment" }
+        else if value.contains("segment") { detail = "segment" }
+        else if value.contains("playlist") || value.contains("manifest") { detail = "playlist" }
+        else if value.contains("connect") { detail = "connection" }
+        else if value.contains("unsupported") { detail = "unsupported" }
+        else if value.contains("no suitable") { detail = "no_suitable_module" }
+        else if value.contains("failed") || value.contains("failure") { detail = "failure" }
+        else { detail = "unspecified" }
+        // Debug traffic is only retained when it describes an identifiable phase.
+        guard logLevel != .debug || detail != "unspecified" else { return }
+        let role: String
+        if value.contains("audio track") || value.contains("audio stream") { role = "audio" }
+        else if value.contains("video track") || value.contains("video stream") { role = "video" }
+        else { role = "unknown" }
+        let key = "\(category)|\(reportedModule)|\(detail)|\(role)|\(logLevel.rawValue)"
+        lock.lock()
+        guard active else { lock.unlock(); return }
+        if detail.hasPrefix("http_") || (logLevel == .error || logLevel == .warning)
+            && (category == "network" || category == "hls") && ["timeout", "dns", "tls", "certificate"].contains(detail) {
+            specificNetworkFailure = true
+        }
+        if let count = counts[key] {
+            counts[key] = count + 1
+            lock.unlock()
+            return
+        }
+        guard counts.count < 40 else { suppressed += 1; lock.unlock(); return }
+        counts[key] = 1
+        let elapsed = String(describing: startedAt.duration(to: .now))
+        lock.unlock()
+        // VLC messages can contain signed URLs and headers. Only log fixed categories.
+        logger.notice("VLCKit event attempt=\(self.label, privacy: .public) elapsed=\(elapsed, privacy: .public) category=\(category, privacy: .public) module=\(reportedModule, privacy: .public) detail=\(detail, privacy: .public) role=\(role, privacy: .public) level=\(logLevel.rawValue, privacy: .public)")
+    }
+
+    func finish() -> Bool {
+        lock.lock()
+        active = false
+        let repeated = counts.filter { $0.value > 1 }.sorted { $0.key < $1.key }
+        let overflow = suppressed
+        let networkFailure = specificNetworkFailure
+        lock.unlock()
+        for (event, count) in repeated {
+            logger.notice("VLCKit event summary attempt=\(self.label, privacy: .public) event=\(event, privacy: .public) count=\(count, privacy: .public)")
+        }
+        if overflow > 0 {
+            logger.notice("VLCKit event summary attempt=\(self.label, privacy: .public) suppressed=\(overflow, privacy: .public)")
+        }
+        return networkFailure
+    }
+}
+
 @MainActor
 final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
     enum Event {
@@ -42,6 +146,7 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
     private(set) var isPlaying = false
     private(set) var videoSize = CGSize.zero
     private(set) var startupFailureReason: String?
+    private(set) var startupHasSpecificNetworkFailure = false
 
     var displayedVideoFrames: UInt64 { player.media?.statistics.displayedPictures ?? 0 }
     var playbackPosition: TimeInterval { nativeElapsed ?? elapsed }
@@ -60,6 +165,14 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
     private let player: VLCMediaPlayer
     private let log = AppLog(subsystem: "com.leshko.freetube", category: "VLCKitPlayback")
     private let expectsVideo: Bool
+    private let requiresExternalAudio: Bool
+    private let startupDiagnosticLabel: String?
+    private var startupLogger: VLCStartupLogger?
+    private var startupStartedAt: ContinuousClock.Instant?
+    private var startupMilestones: Set<String> = []
+    private var nextStartupSampleAt: ContinuousClock.Instant?
+    private var startupBufferingProgress: Float?
+    private var startupSawOpening = false
     private let temporaryPlaylistURL: URL?
     private var state = State.idle
     private var startupStage = "waiting for the video surface"
@@ -70,18 +183,32 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
     private var isAwaitingForegroundPromotion: Bool
 
     convenience init(
-        url: URL, bufferedResume: Bool = false, foregroundPreparation: ForegroundPreparation? = nil,
-        allowsPictureInPicture: Bool = false
+        url: URL, audioURL: URL? = nil, bufferedResume: Bool = false,
+        foregroundPreparation: ForegroundPreparation? = nil, allowsPictureInPicture: Bool = false,
+        startupDiagnosticLabel: String? = nil
     ) throws {
         guard let media = VLCMedia(url: url) else { throw URLError(.unsupportedURL) }
+        if let audioURL {
+            let audio = VLCMediaSlave(url: audioURL, type: .audio, priority: 4)
+            let attached = media.addSlave(audio)
+            if LogFileWriter.shared.isEnabled {
+                let log = AppLog(subsystem: "com.leshko.freetube", category: "VLCKitPlayback")
+                log.info("External audio attachment attempt=\(startupDiagnosticLabel ?? "unknown", privacy: .public) added=\(attached, privacy: .public)")
+            }
+            guard attached else { throw URLError(.cannotOpenFile) }
+        }
         if bufferedResume, !url.isFileURL { media.addOption(":network-caching=2000") }
-        self.init(media: media, bufferedResume: bufferedResume, foregroundPreparation: foregroundPreparation,
-                  allowsPictureInPicture: allowsPictureInPicture)
+        self.init(
+            media: media, expectsVideo: audioURL != nil, requiresExternalAudio: audioURL != nil,
+            startupDiagnosticLabel: startupDiagnosticLabel,
+            bufferedResume: bufferedResume, foregroundPreparation: foregroundPreparation,
+            allowsPictureInPicture: allowsPictureInPicture
+        )
     }
 
     convenience init(
         playlistData: Data, bufferedResume: Bool = false, foregroundPreparation: ForegroundPreparation? = nil,
-        allowsPictureInPicture: Bool = false
+        allowsPictureInPicture: Bool = false, startupDiagnosticLabel: String? = nil
     ) throws {
         let playlistURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("FreeTube-\(UUID().uuidString).m3u8")
@@ -99,6 +226,7 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         }
         self.init(
             media: media, temporaryPlaylistURL: playlistURL, expectsVideo: expectsVideo,
+            startupDiagnosticLabel: startupDiagnosticLabel,
             bufferedResume: bufferedResume, foregroundPreparation: foregroundPreparation,
             allowsPictureInPicture: allowsPictureInPicture
         )
@@ -106,10 +234,13 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
 
     private init(
         media: VLCMedia, temporaryPlaylistURL: URL? = nil, expectsVideo: Bool = false,
+        requiresExternalAudio: Bool = false, startupDiagnosticLabel: String? = nil,
         bufferedResume: Bool, foregroundPreparation: ForegroundPreparation?, allowsPictureInPicture: Bool
     ) {
         self.temporaryPlaylistURL = temporaryPlaylistURL
         self.expectsVideo = expectsVideo
+        self.requiresExternalAudio = requiresExternalAudio
+        self.startupDiagnosticLabel = startupDiagnosticLabel
         drawable = allowsPictureInPicture ? PictureInPictureView() : UIView()
         needsAudioRestore = bufferedResume
         isAwaitingForegroundPromotion = foregroundPreparation != nil
@@ -119,7 +250,11 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
             foregroundAudioSelection = .deferred
         }
         // The iOS output can reset mute when it starts. Set its initial software gain instead.
-        let options = bufferedResume ? ["--quiet", "--audiounit_ios-gain=0", "--no-volume-save"] : ["--quiet"]
+        var options = ["--quiet"]
+        if (requiresExternalAudio || startupDiagnosticLabel != nil), LogFileWriter.shared.isEnabled {
+            options = [temporaryPlaylistURL == nil ? "--verbose=1" : "--verbose=2"]
+        }
+        if bufferedResume { options.append(contentsOf: ["--audiounit_ios-gain=0", "--no-volume-save"]) }
         player = VLCMediaPlayer(options: options)
         super.init()
 
@@ -139,13 +274,29 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         return await finish(at: seconds, autoplay: autoplay, rate: rate)
     }
 
-    func prepare() async -> Bool {
+    func prepare(timeout: Duration = .seconds(12)) async -> Bool {
         guard state == .idle else { return false }
         state = .preparing
         defer {
             if state == .preparing { failStartup() }
         }
-        let deadline = ContinuousClock.now + .seconds(12)
+        if (requiresExternalAudio || startupDiagnosticLabel != nil), LogFileWriter.shared.isEnabled {
+            let logger = VLCStartupLogger(
+                label: startupDiagnosticLabel ?? "unknown", level: temporaryPlaylistURL == nil ? .warning : .debug
+            )
+            startupLogger = logger
+            player.libraryInstance.loggers = [logger]
+            startupStartedAt = .now
+            logStartupSnapshot(outcome: "preparing")
+        }
+        defer {
+            if let startupLogger {
+                // Keep the closed logger attached so libVLC can't fall back to raw logging.
+                startupHasSpecificNetworkFailure = startupLogger.finish()
+                self.startupLogger = nil
+            }
+        }
+        let deadline = ContinuousClock.now + timeout
         // The iOS video output creates its framebuffer from the drawable's initial layout.
         guard await wait(in: .preparing, until: deadline, for: {
             (self.drawable.superview as? VLCKitSurface.Container)?.isReadyForPlayback(self.drawable) == true
@@ -154,13 +305,14 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         guard let audio = player.audio else { return false }
         // Let the decoder prime normally with the previous video surface still visible.
         audio.isMuted = true
-        startupStage = "waiting for playback tracks"
+        startupStage = requiresExternalAudio ? "waiting for video and external audio tracks" : "waiting for playback tracks"
         player.play()
         guard await wait(in: .preparing, until: deadline, for: {
             self.isReadyToPlay
         }), state == .preparing, !Task.isCancelled, player.state == .playing else { return false }
         startupStage = "waiting for playback handoff"
         state = .ready
+        logStartupSnapshot(outcome: "ready")
         return true
     }
 
@@ -173,33 +325,49 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         guard seconds.isFinite, !Task.isCancelled, !hasStartupPlaybackStopped, let audio = player.audio else {
             return false
         }
-        let deadline = ContinuousClock.now + .seconds(requireBufferedVideo ? 8 : 4)
+        let seekStartedAt = ContinuousClock.now
+        let seekDeadline = seekStartedAt + .seconds(requireBufferedVideo ? 8 : 4)
         startupStage = "seeking to the previous position"
         let target = clampedTime(seconds)
         var framesBeforeSeek = requireBufferedVideo ? displayedVideoFrames : 0
-        if abs((nativeElapsed ?? 0) - target) > 0.5 && (target > 0 || player.isSeekable) {
-            guard await wait(in: .finishing, until: deadline, for: { self.player.isSeekable }),
+        let needsSeek = abs((nativeElapsed ?? 0) - target) > 0.5 && (target > 0 || player.isSeekable)
+        if needsSeek {
+            var seekConfirmed = false
+            defer {
+                let seekTime = String(describing: seekStartedAt.duration(to: .now))
+                log.info("""
+                    VLCKit startup seek: attempt=\(self.startupDiagnosticLabel ?? "untracked", privacy: .public) \
+                    target=\(target, privacy: .public)s actual=\(self.nativeElapsed ?? -1, privacy: .public)s \
+                    elapsed=\(seekTime, privacy: .public) confirmed=\(seekConfirmed, privacy: .public)
+                    """)
+            }
+            guard await wait(in: .finishing, until: seekDeadline, for: { self.player.isSeekable }),
                   let time = nativeTime(for: target) else { return false }
             if requireBufferedVideo {
                 framesBeforeSeek = displayedVideoFrames
                 bufferingFinished = false
             }
             player.time = time
-            guard await wait(in: .finishing, until: deadline, for: {
+            guard await wait(in: .finishing, until: seekDeadline, for: {
                 guard let time = self.nativeElapsed else { return false }
                 return abs(time - target) <= 0.5
             }), state == .finishing, !Task.isCancelled, !hasStartupPlaybackStopped else { return false }
+            seekConfirmed = true
         }
 
         if requireBufferedVideo {
             startupStage = "waiting for buffering and a video frame"
-            guard await wait(in: .finishing, until: deadline, for: {
+            guard await wait(in: .finishing, until: seekDeadline, for: {
                 self.bufferingFinished && self.displayedVideoFrames > framesBeforeSeek && self.isAtResumePosition(target)
             }) else { return false }
         }
 
+        guard state == .finishing, !Task.isCancelled, !hasStartupPlaybackStopped else { return false }
         if rate.isFinite, rate > 0 { player.rate = rate }
         let expectedState: VLCMediaPlayerState = autoplay ? .playing : .paused
+        // VLCKit applies play and pause asynchronously. Give the state change its own
+        // allowance after seeking and buffering have completed.
+        let handoffStartedAt = ContinuousClock.now
         if autoplay {
             startupStage = "restoring the playing state"
             if player.state == .paused { player.play() }
@@ -207,9 +375,19 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
             startupStage = "restoring the paused state"
             player.pause()
         }
-        guard await wait(in: .finishing, until: deadline, for: { self.player.state == expectedState }) else {
-            return false
+        let stateConfirmed = await wait(in: .finishing, until: handoffStartedAt + .seconds(2)) {
+            self.player.state == expectedState
         }
+        let handoffTime = String(describing: handoffStartedAt.duration(to: .now))
+        let expected = autoplay ? "playing" : "paused"
+        let size = player.videoSize
+        log.info("""
+            VLCKit startup handoff: attempt=\(self.startupDiagnosticLabel ?? "untracked", privacy: .public) \
+            expected=\(expected, privacy: .public) state=\(self.player.state.rawValue, privacy: .public) \
+            size=\(size.width, privacy: .public)x\(size.height, privacy: .public) elapsed=\(handoffTime, privacy: .public) \
+            confirmed=\(stateConfirmed, privacy: .public)
+            """)
+        guard stateConfirmed else { return false }
         if requireBufferedVideo {
             startupStage = "verifying the buffered resume position"
             guard isAtResumePosition(target) else {
@@ -219,6 +397,10 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         }
         if isForegroundAudioDeferred, player.audioTracks.contains(where: \.isSelected) {
             startupStage = "verifying audio is disabled during foreground preparation"
+            return false
+        }
+        if requiresExternalAudio, !isForegroundAudioDeferred, !player.audioTracks.contains(where: \.isSelected) {
+            startupStage = "verifying the external audio track after seeking"
             return false
         }
         sample()
@@ -247,7 +429,7 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
                   !player.audioTracks.contains(where: { $0.isSelected && $0.trackId == preferredAudioTrackID }) {
             selectTrack(preferredAudioTrackID, for: .audio)
         }
-        if preferredAudioTrackID != nil || !player.audioTracks.isEmpty {
+        if requiresExternalAudio || preferredAudioTrackID != nil || !player.audioTracks.isEmpty {
             guard await wait(in: .active, until: deadline, for: {
                 let tracks = self.player.audioTracks
                 if let preferred = tracks.first(where: { $0.trackId == preferredAudioTrackID }) {
@@ -429,6 +611,9 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.state != .stopped, progress.isFinite else { return }
             self.bufferingFinished = progress >= 1
+            if self.state == .preparing, self.startupLogger != nil {
+                self.startupBufferingProgress = progress
+            }
         }
     }
 
@@ -490,6 +675,10 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
 
     private var isReadyToPlay: Bool {
         guard player.state == .playing, player.isPlaying, nativeElapsed != nil else { return false }
+        if requiresExternalAudio {
+            let tracks = player.audioTracks
+            guard isForegroundAudioDeferred ? !tracks.isEmpty : tracks.contains(where: \.isSelected) else { return false }
+        }
         if hasDrawable, decodedVideoSize != nil { return true }
 
         // Track selection can lag the initial playing state, especially with separate HLS audio.
@@ -708,12 +897,37 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
     private func failStartup() {
         let size = player.videoSize
         startupFailureReason = "\(startupStage), state=\(player.state.rawValue), size=\(size.width)x\(size.height)"
+        logStartupSnapshot(outcome: "failed")
         stop()
+    }
+
+    private func logStartupSnapshot(outcome: String) {
+        guard (requiresExternalAudio || startupDiagnosticLabel != nil), LogFileWriter.shared.isEnabled else { return }
+        let videoTracks = player.videoTracks
+        let audioTracks = player.audioTracks
+        let codecs = selectedCodecs
+        let statistics = player.media?.statistics
+        let openingElapsed = startupStartedAt.map { String(describing: $0.duration(to: .now)) } ?? "unknown"
+        log.notice("""
+            VLCKit startup attempt=\(self.startupDiagnosticLabel ?? "unknown", privacy: .public) outcome=\(outcome, privacy: .public) \
+            stage=\(self.startupStage, privacy: .public) state=\(self.player.state.rawValue, privacy: .public) elapsed=\(openingElapsed, privacy: .public) \
+            buffering=\(self.startupBufferingProgress ?? -1, privacy: .public) \
+            videoTracks=\(videoTracks.count, privacy: .public) audioTracks=\(audioTracks.count, privacy: .public) \
+            videoSelected=\(videoTracks.contains(where: \.isSelected), privacy: .public) audioSelected=\(audioTracks.contains(where: \.isSelected), privacy: .public) \
+            videoCodec=\(codecs.video ?? "unknown", privacy: .public) audioCodec=\(codecs.audio ?? "unknown", privacy: .public) \
+            statisticsAvailable=\(statistics != nil, privacy: .public) \
+            readBytes=\(statistics?.readBytes ?? 0, privacy: .public) demuxBytes=\(statistics?.demuxReadBytes ?? 0, privacy: .public) \
+            decodedVideo=\(statistics?.decodedVideo ?? 0, privacy: .public) decodedAudio=\(statistics?.decodedAudio ?? 0, privacy: .public) \
+            displayed=\(statistics?.displayedPictures ?? 0, privacy: .public)
+            """)
     }
 
     private func wait(in waitingState: State, until deadline: ContinuousClock.Instant, for condition: () -> Bool) async -> Bool {
         while state == waitingState && !Task.isCancelled && ContinuousClock.now < deadline {
             if waitingState == .finishing && hasStartupPlaybackStopped { return false }
+            if waitingState == .preparing, temporaryPlaylistURL != nil, startupLogger != nil {
+                logStartupMilestones()
+            }
             if condition() { return true }
             do {
                 try await Task.sleep(for: .milliseconds(80))
@@ -724,9 +938,44 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         return false
     }
 
+    private func logStartupMilestones() {
+        guard let startedAt = startupStartedAt else { return }
+        let now = ContinuousClock.now
+        if let nextStartupSampleAt, now < nextStartupSampleAt { return }
+        nextStartupSampleAt = now + .milliseconds(250)
+        let stats = player.media?.statistics
+        let elapsed = startedAt.duration(to: now)
+        let milestones: [(String, Bool)] = [
+            ("firstData", (stats?.readBytes ?? 0) > 0),
+            ("firstDemux", (stats?.demuxReadBytes ?? 0) > 0),
+            ("videoTrack", !player.videoTracks.isEmpty),
+            ("audioTrack", !player.audioTracks.isEmpty),
+            ("videoDecoded", (stats?.decodedVideo ?? 0) > 0),
+            ("audioDecoded", (stats?.decodedAudio ?? 0) > 0),
+            ("firstFrame", (stats?.displayedPictures ?? 0) > 0),
+            ("bufferingStarted", startupBufferingProgress != nil),
+            ("bufferingHalf", (startupBufferingProgress ?? -1) >= 0.5),
+            ("bufferingComplete", bufferingFinished),
+            ("after2s", elapsed >= .seconds(2)),
+            ("after5s", elapsed >= .seconds(5)),
+            ("after9s", elapsed >= .seconds(9))
+        ]
+        let reached = milestones.compactMap { name, reached in
+            reached && startupMilestones.insert(name).inserted ? name : nil
+        }
+        if !reached.isEmpty { logStartupSnapshot(outcome: reached.joined(separator: "+")) }
+    }
+
     private func handleState(_ newState: VLCMediaPlayerState) {
         if state == .preparing || state == .ready || state == .finishing {
-            if newState == .error || newState == .stopping || (newState == .stopped && state != .preparing) {
+            if state == .preparing, newState == .opening { startupSawOpening = true }
+            if (requiresExternalAudio || startupDiagnosticLabel != nil), LogFileWriter.shared.isEnabled {
+                log.info("VLCKit startup state attempt=\(self.startupDiagnosticLabel ?? "unknown", privacy: .public) state=\(newState.rawValue, privacy: .public)")
+            }
+            let hlsStoppedAfterOpening = state == .preparing && temporaryPlaylistURL != nil && startupDiagnosticLabel != nil
+                && startupSawOpening && newState == .stopped && player.state == .stopped
+            if newState == .error || newState == .stopping || (newState == .stopped && state != .preparing)
+                || hlsStoppedAfterOpening {
                 failStartup()
             }
             return

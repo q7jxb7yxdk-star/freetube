@@ -52,6 +52,24 @@ def file_sha256(path):
         return hashlib.sha256(stream.read()).hexdigest()
 
 
+def validate_solver(archive):
+    vendor = archive.read("yt_dlp/extractor/youtube/jsc/_builtin/vendor/_info.py").decode()
+    package = archive.read("yt_dlp_ejs/_version.py").decode()
+    required = re.search(r"""^VERSION\s*=\s*['"]([0-9]+\.[0-9]+\.[0-9]+)['"]\s*$""", vendor, re.M)
+    bundled = re.search(r"""^(?:__version__\s*=\s*)?version\s*=\s*['"]([0-9]+\.[0-9]+\.[0-9]+)['"]\s*$""", package, re.M)
+    if not required or not bundled or required[1].split(".")[:2] != bundled[1].split(".")[:2]:
+        raise ValueError("yt-dlp and its bundled EJS solver have incompatible versions")
+    for member in ("yt_dlp_ejs/__init__.py", "yt_dlp_ejs/yt/solver/__init__.py"):
+        if not archive.read(member).decode().strip():
+            raise ValueError(f"Missing EJS package contents in {member}")
+    for script in ("core.min.js", "lib.min.js"):
+        source = archive.read(f"yt_dlp_ejs/yt/solver/{script}").decode()
+        key = re.escape(f"yt.solver.{script}")
+        expected = re.search(rf"""^\s*['"]{key}['"]\s*:\s*['"]([0-9a-f]{{128}})['"]""", vendor, re.M)
+        if not source.strip() or not expected or hashlib.sha3_512(source.encode()).hexdigest() != expected[1]:
+            raise ValueError(f"The bundled EJS {script} could not be verified")
+
+
 def validate_archive(path, release):
     version = release["version"]
     if file_sha256(path) != release["sha256"]:
@@ -59,6 +77,7 @@ def validate_archive(path, release):
     with ZipFile(path) as archive:
         version_source = archive.read("yt_dlp/version.py").decode()
         init_source = archive.read("yt_dlp/__init__.py").decode()
+        validate_solver(archive)
     if f"__version__ = '{version}'" not in version_source.splitlines():
         raise ValueError(f"The downloaded archive does not contain yt-dlp {version}")
 
@@ -83,6 +102,8 @@ def update(pinned):
             raise ValueError("The official digest differs from the pinned digest for the same release")
         release = current
         if destination.is_file() and file_sha256(destination) == release["sha256"]:
+            with ZipFile(destination) as archive:
+                validate_solver(archive)
             print(f"Built-in yt-dlp {release['version']} is ready.")
             return
 

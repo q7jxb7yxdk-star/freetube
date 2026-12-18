@@ -66,7 +66,7 @@ nonisolated func freetube_yt_dlp(
 /// Probes formats without downloading. The caller converts the result before leaving PythonRunner.
 @available(iOS 17.0, *)
 nonisolated func freetube_yt_dlp_extract_info(
-    url: String, useVisionOSClient: Bool = false, forSubtitles: Bool = false
+    url: String, useVisionOSClient: Bool = false, forSubtitles: Bool = false, shortProbe: Bool = false
 ) throws -> PythonObject {
     let module = try YtDlpModule.load()
     let log = AppLog(subsystem: "com.leshko.freetube", category: "ytdlp")
@@ -97,6 +97,11 @@ nonisolated func freetube_yt_dlp_extract_info(
             throw YtDlpModule.ModuleError.invalidArchive
         }
         options["extractor_args"] = extractorArgs
+        if shortProbe {
+            options["socket_timeout"] = 3
+            options["retries"] = 0
+            options["extractor_retries"] = 0
+        }
     }
     options["logger"] = try makeYtDlpLogger { level, message in
         switch level {

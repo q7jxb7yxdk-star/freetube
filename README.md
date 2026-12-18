@@ -6,6 +6,7 @@ FreeTube is a native SwiftUI client for browsing and playing YouTube videos and 
 
 - **Implemented** — Browse the YouTube home feed, search across videos, playlists, and channels, and switch to YouTube Music for music search and discovery. Recent searches are stored locally.
 - **Implemented** — Play local files or supported streams through a shared mini-player and expanded player. Playback supports queues, resume positions, and route-dependent controls. Music has its own queue, shuffle, repeat, local playlists, and offline audio.
+- **Implemented** — For on-demand video, **Highest** can start a verified 2160p HLS stream as soon as it is available. When higher resolutions fail, the player tries available lower resolutions and retains the requested resume position while switching candidates.
 - **Implemented** — After landscape full-screen playback ends, iPad returns to the standard player layout with playback controls and the selected panel. On iPhone, the expanded player stays open and asks iOS to return the window to portrait.
 - **Implemented, optional sign-in** — Sign in from Library to access account history, playlists, liked videos, Watch Later, subscribed channels, and supported engagement actions. A Google Cloud API key is unnecessary.
 - **Implemented, optional sign-in** — In **Watch later**, use a video's **•••** menu to move it up or down, remove it from the playlist, download it, or share its YouTube link. In **Watch history**, tap a video to resume. If YouTube's position is missing or at or beyond the end, FreeTube uses any valid position saved on the device. Use **••• → Remove from watch history** or swipe left to remove an entry from your YouTube history.
@@ -21,9 +22,9 @@ These screenshots illustrate earlier app screens and may differ from the current
 | Item | Repository requirement |
 |---|---|
 | App platform | iPhone and iPad. The FreeTube target sets iOS/iPadOS **27.0** in Debug and Release. The project also enables the Designed for iPhone/iPad option on compatible Macs. |
-| Apple tooling | Xcode with the iOS 27 SDK and SwiftPM. The project records an Xcode 27.2 upgrade check and uses Swift 5 language mode. The vendored PythonKit manifest declares Swift tools 6.0. The repository does not pin an exact Xcode installation or build-host macOS version. |
+| Apple tooling | Xcode with the iOS 27 SDK and SwiftPM. The project records an Xcode 27.3 upgrade check and uses Swift 5 language mode. The vendored PythonKit manifest declares Swift tools 6.0. The repository does not pin an exact Xcode installation or build-host macOS version. |
 | Host utilities | Bash, Python 3, curl, shasum, tar, and rsync for asset preparation. The build phase also uses Xcode-provided tooling. The host Python version is unspecified. |
-| Embedded runtime | CPython **3.15.2** and bundled yt-dlp **2026.11.23**, selected by the preparation script and the [yt-dlp version record](FreeTube/Vendor/yt-dlp.json). |
+| Embedded runtime | CPython **3.15.2** and the bundled yt-dlp **2026.12.12** archive, which includes EJS **0.9.0**. See the [yt-dlp version record](FreeTube/Vendor/yt-dlp.json). |
 | Packages | Xcode SwiftPM resolves the [committed pins](FreeTube/FreeTube.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved). The project also references vendored PythonKit and FFmpeg packages. |
 | Network and account | Initial setup needs access to upstream artifacts. Live features need provider access. Google sign-in is optional and applies to account features. |
 
@@ -69,7 +70,9 @@ xcodebuild -resolvePackageDependencies -project FreeTube/FreeTube.xcodeproj -sch
 python3 FreeTube/Scripts/update-dependencies.py --check
 ```
 
-For an intentional bundled yt-dlp update, build the **Update Built-in yt-dlp** scheme in Xcode. It updates the pin and local archive after checking the release checksum. **Settings → yt-dlp → Update now** checks for an installed-app update through a separate runtime path. See [maintenance commands and validation](TECHNICAL_DOCUMENTATION.md#testing).
+To update the bundled yt-dlp archive, use `python3 FreeTube/Scripts/update-dependencies.py --apply` or the **Update Built-in yt-dlp** scheme in Xcode. The archive is verified with its included EJS solver before it replaces the bundled pair. Install a build with the updated archive to ship that pair to a device.
+
+An installed build with paired updates can use **Settings → yt-dlp → Update now** to download and verify an updated pair. After a successful update, fully close and reopen FreeTube to activate it. See [maintenance commands and validation](TECHNICAL_DOCUMENTATION.md#testing).
 
 The iOS app has a DEBUG JavaScriptCore smoke check. Xcode Build/Test and signed-in runtime checks are manual. The separate distribution portal documents its own local checks and tests.
 
