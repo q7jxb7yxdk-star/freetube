@@ -1,6 +1,6 @@
 import { acmeEnabled, handleAcme, sendAcmeProfile } from "../src/acme.ts";
 import {
-  acceptProfile, adminDevices, changeDevice, exportDevices, getDevice, newInvite,
+  acceptProfile, adminDevices, changeDevice, createAdminDevice, exportDevices, getDevice, newInvite,
   profileResult, prune, publicDevice, redeemInvite, registerDevice, sendProfile, session,
 } from "../src/devices.ts";
 import {
@@ -60,6 +60,10 @@ async function handle({ request, env }: Pick<EventContext<PortalEnv, string, Rec
     if (path === "/api/admin/devices/export") {
       method(request, "GET");
       return exportDevices(env);
+    }
+    if (path === "/api/admin/devices") {
+      method(request, "POST");
+      return createAdminDevice(request, env);
     }
     const parts = path.split("/");
     const [, , , kind, id, action] = parts;

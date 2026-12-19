@@ -7,6 +7,7 @@ FreeTube is a native SwiftUI client for browsing and playing YouTube videos and 
 - **Implemented** — Browse the YouTube home feed, search across videos, playlists, and channels, and switch to YouTube Music for music search and discovery. Recent searches are stored locally.
 - **Implemented** — Play local files or supported streams through a shared mini-player and expanded player. Playback supports queues, resume positions, and route-dependent controls. Music has its own queue, shuffle, repeat, local playlists, and offline audio.
 - **Implemented** — For on-demand video, **Highest** can start a verified 2160p HLS stream as soon as it is available. When higher resolutions fail, the player tries available lower resolutions and retains the requested resume position while switching candidates.
+- **Implemented** — If the screen rotates while a video is preparing, VLCKit waits for the player layout to settle before presenting the video.
 - **Implemented** — After landscape full-screen playback ends, iPad returns to the standard player layout with playback controls and the selected panel. On iPhone, the expanded player stays open and asks iOS to return the window to portrait.
 - **Implemented, optional sign-in** — Sign in from Library to access account history, playlists, liked videos, Watch Later, subscribed channels, and supported engagement actions. A Google Cloud API key is unnecessary.
 - **Implemented, optional sign-in** — In **Watch later**, use a video's **•••** menu to move it up or down, remove it from the playlist, download it, or share its YouTube link. In **Watch history**, tap a video to resume. If YouTube's position is missing or at or beyond the end, FreeTube uses any valid position saved on the device. Use **••• → Remove from watch history** or swipe left to remove an entry from your YouTube history.
@@ -39,6 +40,8 @@ These screenshots illustrate earlier app screens and may differ from the current
    ```
 
    Preparation verifies SHA-256 and places the generated assets under `FreeTube/Vendor/`. Keep the committed SwiftPM lockfile and let Xcode resolve its pinned dependencies.
+
+   If Xcode reports several `Missing package product` errors at once, check the latest **Resolve Packages** report for the underlying error. If a later report succeeds, retry the build.
 
 3. Select the **FreeTube** app scheme and use **Product → Run** on an iOS 27 or later simulator or supported device. Choose your own signing team in **Signing & Capabilities** for device builds. A compatible Mac can run the iPad app if Xcode offers that destination. The checkout contains one app target and no separate native macOS target.
 4. Open **Search** for live browsing. Use **Library** to sign in if you need account features. **Downloads** and the local music library can open previously saved files offline. A fresh installation requires a connection to fetch content. The app has no bundled demo catalog or backend to start.

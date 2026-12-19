@@ -60,6 +60,32 @@
             <a class="secondary" href="https://developer.apple.com/account/resources/devices/list" target="_blank" rel="noopener noreferrer">Apple Developer</a>
           </div>
         </div>
+        <details id="add-device">
+          <summary data-i18n="addDevice">手動新增裝置</summary>
+          <form id="add-device-form" class="form-grid">
+            <div>
+              <label for="add-device-udid">UDID</label>
+              <input id="add-device-udid" maxlength="40" autocomplete="off" spellcheck="false" required>
+            </div>
+            <div>
+              <label for="add-device-name" data-i18n="deviceName">裝置名稱</label>
+              <input id="add-device-name" maxlength="80" autocomplete="off" required>
+            </div>
+            <div>
+              <label for="add-device-user" data-i18n="optionalUserName">用戶名稱（選填）</label>
+              <input id="add-device-user" maxlength="80" autocomplete="off">
+            </div>
+            <div>
+              <label for="add-device-platform" data-i18n="platform">平台</label>
+              <select id="add-device-platform">
+                <option value="ios">iOS</option>
+                <option value="ipados">iPadOS</option>
+              </select>
+            </div>
+            <label class="wide"><input id="add-device-apple" type="checkbox" checked> <span data-i18n="apple">Apple 已登記</span></label>
+            <button id="submit-device" class="primary wide" type="submit" data-i18n="addDeviceSubmit">新增裝置</button>
+          </form>
+        </details>
         <label for="device-search" data-i18n="search">搜尋裝置</label>
         <input id="device-search" type="search" autocomplete="off">
         <div id="devices" class="records"></div>

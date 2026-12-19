@@ -116,6 +116,41 @@ async function invite() {
   return { code, headers: { Cookie: cookie } };
 }
 
+test("administrator can add an Apple-registered device and manage its user name", async () => {
+  const fixture = { udid: "dddddddd-eeeeeeeeeeeeeeee", name: "Test iPad", userName: "測試用戶", platform: "ipados" };
+  const add = (body, headers = admin) => api("/api/admin/devices", { method: "POST", headers, body });
+  assert.equal((await add(fixture, {})).status, 401);
+  assert.equal((await add({ ...fixture, udid: "invalid" })).status, 400);
+  const created = await add(fixture);
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+  const path = `/api/admin/devices/${id}`;
+  const read = async () => {
+    const { devices } = await (await api("/api/admin/state", { headers: admin })).json();
+    return devices.find((device) => device.id === id);
+  };
+  const change = (body) => api(path, { method: "PATCH", headers: admin, body });
+  try {
+    const duplicate = await add({ ...fixture, udid: fixture.udid.toUpperCase() });
+    assert.equal(duplicate.status, 409);
+    assert.equal((await duplicate.json()).error, "duplicate_udid");
+    const device = await read();
+    assert.equal(device.udid, fixture.udid.toUpperCase());
+    assert.equal(device.platform, "ipados");
+    assert.equal(device.userName, fixture.userName);
+    assert.equal(device.status, "Pending");
+    assert.equal(device.appleRegistered, true);
+    assert.equal(device.profileVerified, false);
+    assert.equal((await change({ userName: " 更新名稱 " })).status, 200);
+    assert.equal((await change({ status: "Approved" })).status, 200);
+    assert.equal((await read()).userName, "更新名稱");
+    assert.equal((await change({ userName: "" })).status, 200);
+    assert.equal((await read()).userName, "");
+  } finally {
+    assert.equal((await api(path, { method: "DELETE", headers: admin })).status, 204);
+  }
+});
+
 test("private registration, release publication, OTA streaming and revocation", async () => {
   assert.equal((await api("/")).status, 200);
   assert.equal((await api("/admin")).status, 200);
@@ -154,7 +189,10 @@ test("private registration, release publication, OTA streaming and revocation", 
   const first = (await states()).devices.find((device) => device.udid === udid);
   const second = (await states()).devices.find((device) => device.udid === other);
   assert.equal(first.platform, "ipados");
+  assert.equal(first.userName, "");
   const change = (id, body) => api(`/api/admin/devices/${id}`, { method: "PATCH", headers: admin, body });
+  assert.equal((await change(first.id, { userName: "Private user name" })).status, 200);
+  assert.equal("userName" in (await (await api("/api/status", a)).json()).device, false);
   assert.equal((await change(first.id, { status: "Approved" })).status, 200);
   const exported = await api("/api/admin/devices/export", { headers: admin });
   assert.match(exported.headers.get("Content-Disposition"), /\.txt/);

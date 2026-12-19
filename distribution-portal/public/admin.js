@@ -20,6 +20,14 @@
     deviceHelp:
       "Mark Apple registration complete after registering the device in Apple Developer.",
     export: "Export devices for Apple registration",
+    addDevice: "Add a device manually",
+    addDeviceSubmit: "Add device",
+    deviceName: "Device name",
+    userName: "User name",
+    optionalUserName: "User name (optional)",
+    deviceAdded: "Device added.",
+    duplicate_udid: "This UDID already exists. Search for it in the device list.",
+    invalid_udid: "Enter a valid UDID.",
     releaseLabel: "RELEASES",
     releases: "Releases",
     releaseHelp:
@@ -83,6 +91,10 @@
     pruned: "Records removed",
   };
   const zh = {
+    userName: "用戶名稱",
+    deviceAdded: "已新增裝置。",
+    duplicate_udid: "此 UDID 已存在，可在裝置清單搜尋。",
+    invalid_udid: "請輸入有效的 UDID。",
     emptyDevices: "尚未有裝置。",
     emptyReleases: "尚未有版本。",
     status: "狀態",
@@ -229,7 +241,7 @@
       notice(t("checkingSave"));
       try {
         const latest = (await fetchState()).devices.find((device) => device.id === id);
-        saved = latest?.status === changes.status && latest.appleRegistered === changes.appleRegistered;
+        saved = Boolean(latest && Object.entries(changes).every(([key, value]) => latest[key] === value));
       } catch (checkError) {
         if (checkError.message === "signInAgain") throw new Error("signInToCheckSave");
       }
@@ -304,7 +316,7 @@
     devices.replaceChildren();
     const query = $("device-search").value.trim().toLowerCase();
     const matches = state.devices.filter((device) => [
-      device.name, device.udid, device.model, device.os, device.platform, device.status, t(device.status),
+      device.name, device.userName, device.udid, device.model, device.os, device.platform, device.status, t(device.status),
     ].some((value) => value?.toLowerCase().includes(query)));
     if (!matches.length) devices.append(text("p", t(state.devices.length ? "noMatches" : "emptyDevices")));
     for (const device of matches) {
@@ -343,9 +355,20 @@
       apple.checked = saving?.appleRegistered ?? device.appleRegistered;
       appleLabel.append(apple, document.createTextNode(t("apple")));
       card.append(appleLabel);
+      const userLabel = text("label", t("userName"));
+      const user = document.createElement("input");
+      user.maxLength = 80;
+      user.autocomplete = "off";
+      user.value = saving?.userName ?? device.userName ?? "";
+      userLabel.append(user);
+      card.append(userLabel);
       const actions = text("div", "", "record-actions");
       const save = button(t(saving?.label ?? "save"), "secondary", async () => {
-        await saveDevice(device.id, { status: status.value, appleRegistered: apple.checked }, updateSaveControl);
+        const userName = user.value.trim();
+        const changes = { status: status.value, appleRegistered: apple.checked };
+        if (userName !== (device.userName ?? "")) changes.userName = userName;
+        await saveDevice(device.id, changes, updateSaveControl);
+        user.value = userName;
       });
       const updateSaveControl = (label) => {
         const busy = label !== "save";
@@ -441,6 +464,35 @@
     }
   }
   $("device-search").addEventListener("input", render);
+  $("add-device-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    if ($("submit-device").disabled) return;
+    const device = {
+      udid: $("add-device-udid").value.trim(),
+      name: $("add-device-name").value.trim(),
+      userName: $("add-device-user").value.trim(),
+      platform: $("add-device-platform").value,
+      appleRegistered: $("add-device-apple").checked,
+    };
+    for (const control of form.elements) control.disabled = true;
+    try {
+      await api("/api/admin/devices", {
+        method: "POST",
+        body: JSON.stringify(device),
+        readJson: true,
+      });
+      form.reset();
+      $("add-device").open = false;
+      $("device-search").value = "";
+      notice(t("deviceAdded"));
+      await refresh();
+    } catch (error) {
+      errorMessage(error);
+    } finally {
+      for (const control of form.elements) control.disabled = false;
+    }
+  });
   $("prune").addEventListener("click", async () => {
     if (!confirm(t("confirmPrune"))) return;
     const control = $("prune");

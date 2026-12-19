@@ -53,6 +53,8 @@ Video-on-demand and high-quality live playback compare concurrent lookups. For l
 
 For the first 2160p HLS attempt on the restricted **Highest** path, the playback-track preparation limit is ten seconds instead of six. The seek and buffer checks use a separate four-second limit, or eight seconds for buffered recovery. Playback-state handoff has its own two-second limit. A failed start at a saved nonzero position can retry from the beginning. The player preserves position across supported route and quality changes, and its background/foreground recovery can stage and verify a replacement player.
 
+`VLCKitSurface` requires the current viewport size to hold for at least 120 milliseconds before VLCKit starts or hands off video. The normal video handoff allows up to two seconds for this check after the expected play or pause state is reached. The drawable fits the VLC window to its current bounds when the window attaches and synchronizes its layout again before handoff. VLC continues to determine video placement and aspect ratio.
+
 Music uses AVFoundation for saved audio first, then guest TVHTML5 AAC candidates and default/visionOS yt-dlp probes. The music queue owns track selection, shuffled order and repeat separately from the video queue. Video recommendations can populate Up Next after playback starts. Eligible video playback samples positions for local resume and optional watch reporting independently of stream resolution.
 
 `PlayerStateManager` updates `playbackCompletionID` when VLCKit or AVPlayer reaches the end of the current item. `FullScreenPlayer` handles the event while the expanded player is open in an active landscape layout. On iPad, it shows the standard player layout if playback has stopped, and iPadOS continues to manage the window orientation. The player resumes its size-based layout when playback starts again or the player closes. On iPhone, the player requests portrait through UIKit when the hosting window scene is in landscape and logs any rejection. The player stays open, and queue advancement follows its existing rules. The standard layout transition was observed on iPad. The iPhone test log contained no rotation rejection, and the resulting window orientation was not recorded.
@@ -131,6 +133,12 @@ OSLog categories capture service and playback diagnostics. Optional file logging
 
 For 4K HLS with Diagnostics enabled, `masterRequest` links the master HTTP timing to the VLC attempt ID. That attempt identifies opening milestones, categorized VLC events, seek timing, and state handoff. Logs can show when data arrives, tracks appear, buffers fill, and decoding or frame output begins. A slow or failed preparation without a specific VLC network error can trigger bounded independent requests for identifiable child playlists and initial media. These run after stream selection and record their own HTTP status and timing. The 4K diagnostic fields omit signed media URLs and credentials.
 
+With Diagnostics enabled, `VLCKit video viewport` records the container, drawable, and available render output sizes at startup and handoff. It records a separate entry if the handoff times out waiting for a stable viewport.
+
+## Ad Hoc distribution portal
+
+Administrators can set, edit, clear, and search an optional user name on a device record. The public device status response exposes the device name and registration status while the user name appears in the admin API. The portal's D1 schema requires [migration 0003](distribution-portal/migrations/0003_device_user_name.sql) for the new field. See the [portal deployment guide](distribution-portal/docs/deployment.md) for the migration workflow.
+
 ## Security and privacy
 
 - Login runs in an ephemeral WebKit store. Only the required account cookie set is used to start the session, and Keychain storage uses `AfterFirstUnlockThisDeviceOnly`. If writing Keychain fails, the in-memory sign-in can still work for the current process. Device-local SwiftData, settings, and downloads use platform storage. No additional app-level database encryption policy is declared.
@@ -155,6 +163,8 @@ The dependency check requires network access and can report GitHub rate-limit gu
 Signed-in changes to Watch Later and History require manual verification against YouTube. Check Watch Later order after reopening the playlist and exercise both History removal entry points with videos and Shorts.
 
 For 4K startup verification, open the same video at the same saved position on iPhone and iPad with **Highest** selected. Compare tap-to-play time, the actual resolution and resume position, and whether a failed 4K attempt preserves the target while trying lower resolutions. Device logs confirmed 2160p playback after the longer preparation limit. The additional opening diagnostics and early 4K selection still need on-device timing measurements.
+
+To verify startup layout on iPad and iPhone, rotate repeatedly between portrait and landscape while **Preparing…** is visible. Check that the first visible frame fits the final viewport and that the mini-player and expanded player still exchange the video surface when opened or collapsed. The rotation change still needs device verification.
 
 ## Known limitations and technical debt
 

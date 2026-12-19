@@ -28,6 +28,7 @@ export interface DeviceRow {
   udid_encrypted: string;
   udid_hash: string;
   name: string;
+  user_name: string | null;
   model: string | null;
   os: string | null;
   platform: "ios" | "ipados";
@@ -218,6 +219,28 @@ export function publicDevice(row: DeviceRow) {
   };
 }
 
+export async function createAdminDevice(request: Request, env: PortalEnv) {
+  const body = await readJson(request);
+  const udid = normalizeUdid(body.udid);
+  const name = validText(body.name, 80);
+  const userName = validText(body.userName, 80, true);
+  const platform = body.platform ?? "ios";
+  if (platform !== "ios" && platform !== "ipados") throw new HttpError(400, "invalid_fields");
+  const appleRegistered = body.appleRegistered ?? true;
+  if (typeof appleRegistered !== "boolean") throw new HttpError(400, "invalid_fields");
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  const result = await env.DB.prepare(`
+    INSERT INTO devices (id, udid_hash, udid_encrypted, name, user_name, platform,
+      apple_registered, profile_verified, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+    ON CONFLICT (udid_hash) DO NOTHING
+  `).bind(id, await digest(env, "udid", udid), await encrypt(env, "device:" + id, udid),
+    name, userName, platform, Number(appleRegistered), now, now).run();
+  if (!result.meta.changes) throw new HttpError(409, "duplicate_udid");
+  return json({ id }, 201);
+}
+
 export async function adminDevices(env: PortalEnv, releaseId?: string) {
   const { results } = await env.DB.prepare(`
     SELECT d.*, EXISTS (SELECT 1 FROM release_devices rd WHERE rd.udid_hash = d.udid_hash AND rd.release_id = ?) AS eligible
@@ -226,6 +249,7 @@ export async function adminDevices(env: PortalEnv, releaseId?: string) {
   return Promise.all(results.map(async (row) => ({
     ...publicDevice(row),
     id: row.id,
+    userName: row.user_name ?? "",
     udid: await decrypt(env, "device:" + row.id, row.udid_encrypted),
     model: row.model,
     os: row.os,
@@ -266,12 +290,15 @@ export async function changeDevice(request: Request, env: PortalEnv, id: string)
     throw new HttpError(400, "invalid_fields");
   }
   const registered = typeof body.appleRegistered === "boolean" ? Number(body.appleRegistered) : null;
-  if (status === null && registered === null) throw new HttpError(400, "invalid_fields");
+  const hasUserName = body.userName !== undefined;
+  const userName = validText(body.userName, 80, true);
+  if (status === null && registered === null && !hasUserName) throw new HttpError(400, "invalid_fields");
   const results = await env.DB.batch([
     env.DB.prepare(`
-      UPDATE devices SET status = COALESCE(?, status), apple_registered = COALESCE(?, apple_registered), updated_at = ?
+      UPDATE devices SET status = COALESCE(?, status), apple_registered = COALESCE(?, apple_registered),
+        user_name = CASE WHEN ? THEN ? ELSE user_name END, updated_at = ?
       WHERE id = ?
-    `).bind(status, registered, Date.now(), id),
+    `).bind(status, registered, Number(hasUserName), userName, Date.now(), id),
     env.DB.prepare(`
       DELETE FROM ota_grants WHERE invitation_id IN (
         SELECT i.id FROM invitations i JOIN devices d ON d.id = i.device_id

@@ -83,12 +83,15 @@ struct VLCKitSurface: UIViewRepresentable {
 
     final class Container: UIView {
         private var drawables: [UIView] = []
+        private var laidOutSize = CGSize.zero
+        private var viewportChangedAt = ContinuousClock.now
         var isCurrentHost: () -> Bool = { false }
         var canStartPlayback: () -> Bool = { false }
 
         func isReadyForPlayback(_ drawable: UIView) -> Bool {
             window != nil && drawable.superview === self && !bounds.isEmpty
                 && drawable.frame == bounds && isCurrentHost() && canStartPlayback()
+                && bounds.size == laidOutSize && viewportChangedAt.duration(to: .now) >= .milliseconds(120)
         }
 
         func show(active: UIView?, staged: UIView?) {
@@ -110,6 +113,11 @@ struct VLCKitSurface: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            // Rotation can lay out several valid sizes before reaching the final viewport.
+            if bounds.size != laidOutSize {
+                laidOutSize = bounds.size
+                viewportChangedAt = .now
+            }
             guard isCurrentHost(), !bounds.isEmpty else { return }
             // Give a newly attached VLC drawable the laid-out viewport size before use.
             for drawable in drawables {

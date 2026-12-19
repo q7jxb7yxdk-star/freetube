@@ -135,7 +135,7 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         case enabled(preferredTrackID: String?)
     }
 
-    let drawable: UIView
+    var drawable: UIView { videoDrawable }
     var onPictureInPicturePlay: (() -> Void)?
     var onPictureInPicturePause: (() -> Void)?
     var onPictureInPictureSeek: ((TimeInterval, @escaping () -> Void) -> Void)?
@@ -163,6 +163,7 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
     }
 
     private let player: VLCMediaPlayer
+    private let videoDrawable: DrawableView
     private let log = AppLog(subsystem: "com.leshko.freetube", category: "VLCKitPlayback")
     private let expectsVideo: Bool
     private let requiresExternalAudio: Bool
@@ -241,7 +242,7 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         self.expectsVideo = expectsVideo
         self.requiresExternalAudio = requiresExternalAudio
         self.startupDiagnosticLabel = startupDiagnosticLabel
-        drawable = allowsPictureInPicture ? PictureInPictureView() : UIView()
+        videoDrawable = allowsPictureInPicture ? PictureInPictureView() : DrawableView()
         needsAudioRestore = bufferedResume
         isAwaitingForegroundPromotion = foregroundPreparation != nil
         if case .videoOnly = foregroundPreparation {
@@ -299,13 +300,14 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         let deadline = ContinuousClock.now + timeout
         // The iOS video output creates its framebuffer from the drawable's initial layout.
         guard await wait(in: .preparing, until: deadline, for: {
-            (self.drawable.superview as? VLCKitSurface.Container)?.isReadyForPlayback(self.drawable) == true
+            self.hasReadyVideoViewport
         }), state == .preparing, !Task.isCancelled else { return false }
         startupStage = "preparing muted audio"
         guard let audio = player.audio else { return false }
         // Let the decoder prime normally with the previous video surface still visible.
         audio.isMuted = true
         startupStage = requiresExternalAudio ? "waiting for video and external audio tracks" : "waiting for playback tracks"
+        logVideoViewport(at: "start")
         player.play()
         guard await wait(in: .preparing, until: deadline, for: {
             self.isReadyToPlay
@@ -403,6 +405,15 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
             startupStage = "verifying the external audio track after seeking"
             return false
         }
+        if decodedVideoSize != nil {
+            startupStage = "waiting for the video viewport to settle"
+            guard await wait(in: .finishing, until: .now + .seconds(2), for: { self.hasReadyVideoViewport }) else {
+                logVideoViewport(at: "handoff timeout")
+                return false
+            }
+            videoDrawable.synchronizeVideoOutput()
+            logVideoViewport(at: "handoff")
+        }
         sample()
         guard state == .finishing, !Task.isCancelled, player.state == expectedState else { return false }
         state = .active
@@ -440,11 +451,14 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         }
         let frames = displayedVideoFrames
         player.play()
-        return await wait(in: .active, until: deadline, for: {
+        guard await wait(in: .active, until: deadline, for: {
             self.player.state == .playing && self.displayedVideoFrames > frames
                 && self.decodedVideoSize != nil && self.isAtResumePosition(position)
-                && (self.drawable.superview as? VLCKitSurface.Container)?.isReadyForPlayback(self.drawable) == true
-        })
+                && self.hasReadyVideoViewport
+        }), !Task.isCancelled else { return false }
+        videoDrawable.synchronizeVideoOutput()
+        logVideoViewport(at: "foreground handoff")
+        return true
     }
 
     func releaseForegroundAudio() {
@@ -667,6 +681,25 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         drawable.window != nil && drawable.bounds.width > 0 && drawable.bounds.height > 0
     }
 
+    private var hasReadyVideoViewport: Bool {
+        (drawable.superview as? VLCKitSurface.Container)?.isReadyForPlayback(drawable) == true
+    }
+
+    private func logVideoViewport(at stage: String) {
+        guard LogFileWriter.shared.isEnabled else { return }
+        let viewport = drawable.superview?.bounds.size ?? .zero
+        let drawableSize = drawable.bounds.size
+        let output = videoDrawable.sampleBufferDisplayLayer?.bounds.size ?? drawable.subviews.first?.bounds.size
+        let outputSize = output.map { "\($0.width)x\($0.height)" } ?? "pending"
+        log.info("""
+            VLCKit video viewport: stage=\(stage, privacy: .public) \
+            attempt=\(self.startupDiagnosticLabel ?? "untracked", privacy: .public) \
+            viewport=\(viewport.width, privacy: .public)x\(viewport.height, privacy: .public) \
+            drawable=\(drawableSize.width, privacy: .public)x\(drawableSize.height, privacy: .public) \
+            output=\(outputSize, privacy: .public)
+            """)
+    }
+
     private var decodedVideoSize: CGSize? {
         guard player.hasVideoOut else { return nil }
         let size = player.videoSize
@@ -733,8 +766,39 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
         (drawable as? PictureInPictureView)?.refreshPlaybackState()
     }
 
+    private class DrawableView: UIView {
+        override func didAddSubview(_ subview: UIView) {
+            super.didAddSubview(subview)
+            // VLC can attach its window after the drawable has already changed size.
+            // Fit the window to the drawable and leave video placement to VLC.
+            subview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            subview.frame = bounds
+        }
+
+        func synchronizeVideoOutput() {
+            for output in subviews {
+                if output.frame != bounds { output.frame = bounds }
+                output.setNeedsLayout()
+                output.layoutIfNeeded()
+            }
+        }
+
+        var sampleBufferDisplayLayer: AVSampleBufferDisplayLayer? {
+            // VLCKit wraps its sample buffer view in a window view inside the drawable.
+            firstSampleBufferDisplayLayer(in: layer)
+        }
+
+        private func firstSampleBufferDisplayLayer(in layer: CALayer) -> AVSampleBufferDisplayLayer? {
+            if let displayLayer = layer as? AVSampleBufferDisplayLayer { return displayLayer }
+            for child in layer.sublayers ?? [] {
+                if let displayLayer = firstSampleBufferDisplayLayer(in: child) { return displayLayer }
+            }
+            return nil
+        }
+    }
+
     // VLCKit prepares the drawable on the main queue and calls its media controls from AVKit.
-    private final class PictureInPictureView: UIView, @preconcurrency VLCPictureInPictureDrawable,
+    private final class PictureInPictureView: DrawableView, @preconcurrency VLCPictureInPictureDrawable,
         @preconcurrency VLCPictureInPictureMediaControlling {
         weak var playback: VLCKitPlayback?
         private weak var controller: VLCPictureInPictureWindowControlling?
@@ -819,19 +883,6 @@ final class VLCKitPlayback: NSObject, VLCMediaPlayerDelegate {
             if isPictureInPictureActive { controller?.stopPictureInPicture() }
             isPictureInPictureActive = false
             controller = nil
-        }
-
-        private var sampleBufferDisplayLayer: AVSampleBufferDisplayLayer? {
-            // VLCKit wraps its sample buffer view in a window view inside the drawable.
-            firstSampleBufferDisplayLayer(in: layer)
-        }
-
-        private func firstSampleBufferDisplayLayer(in layer: CALayer) -> AVSampleBufferDisplayLayer? {
-            if let displayLayer = layer as? AVSampleBufferDisplayLayer { return displayLayer }
-            for child in layer.sublayers ?? [] {
-                if let displayLayer = firstSampleBufferDisplayLayer(in: child) { return displayLayer }
-            }
-            return nil
         }
 
         private func stopObservingDecodeFailures() {
